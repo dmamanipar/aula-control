@@ -55,11 +55,18 @@ Los botones actúan sobre **todos** los equipos, o solo sobre los marcados en la
 | Iniciar | sesión con los minutos y el intervalo indicados; avisa de quien no se registró |
 | Ampliar | añade minutos a las sesiones en curso |
 | Finalizar | termina antes de tiempo (pide un segundo clic) |
+| Enviar archivo | elige un archivo (hasta 2 GB) y lo pone en la lista de los alumnos |
 | Abrir grabaciones | abre la carpeta de evidencias |
 
 Con sesiones en curso, cerrar la ventana solo la minimiza. En el alumno, la franja de grabación se puede
 arrastrar a otro sitio de la pantalla. Al terminar la sesión la ventana del alumno se oculta sola a los
 5 segundos; el programa sigue conectado y reaparece cuando se le pide algo.
+
+**Archivos.** Nada se descarga solo: cada alumno pulsa **Descargar** (durante la grabación, con el botón
+**Archivos** de la franja). Se guardan en `Descargas\Aula Control` sin reemplazar archivos existentes.
+La consola muestra cuántos equipos lo descargaron. Un equipo que no estaba conectado no lo recibe, y al
+reiniciar el servidor hay que volver a enviarlo. Mientras queden archivos sin descargar, la ventana del
+alumno no se oculta.
 
 Sin interfaz gráfica sigue disponible `aula-servidor <datos> <pki\servidor>`, con órdenes escritas.
 No abra la consola y `aula-servidor` a la vez.

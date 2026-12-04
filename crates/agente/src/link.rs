@@ -27,6 +27,8 @@ pub(crate) struct Outbox {
 pub(crate) enum Event {
     Connected(Outbox),
     Message(Envelope),
+    /// Stream abierto por el servidor para entregar un archivo.
+    File(FramedRecv),
     Disconnected,
 }
 
@@ -76,6 +78,17 @@ async fn session(
         media: media_tx,
     };
     events.send(Event::Connected(outbox)).await?;
+    let files = tokio::spawn({
+        let (connection, events) = (connection.clone(), events.clone());
+        async move {
+            while let Ok(stream) = connection.accept_uni().await {
+                let recv = FramedRecv::new(stream, Channel::File);
+                if events.send(Event::File(recv)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
     let result = loop {
         match incoming.recv().await {
             Ok(Some(message)) => events.send(Event::Message(message)).await?,
@@ -85,6 +98,7 @@ async fn session(
     };
     control_writer.abort();
     media_writer.abort();
+    files.abort();
     connection.close(0u32.into(), b"fin");
     result
 }

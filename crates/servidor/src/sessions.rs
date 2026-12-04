@@ -180,6 +180,7 @@ fn local_time(ms: i64) -> DateTime<Local> {
 #[derive(Debug)]
 pub struct Server {
     db: SqlitePool,
+    data: PathBuf,
     recordings: PathBuf,
     key: SigningKey,
     /// Serializa los cambios de estado y la escritura de manifiestos.
@@ -202,6 +203,7 @@ impl Server {
         sqlx::migrate!().run(&db).await?;
         Ok(Self {
             db,
+            data: data_dir.to_owned(),
             recordings,
             key,
             write: Mutex::new(()),
@@ -210,6 +212,10 @@ impl Server {
 
     pub async fn close(self) {
         self.db.close().await;
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data
     }
 
     pub fn folder_of(&self, session: &Session) -> PathBuf {

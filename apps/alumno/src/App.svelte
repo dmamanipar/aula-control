@@ -2,12 +2,23 @@
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
 
+  type SharedFile = {
+    id: string;
+    name: string;
+    size: number;
+    state: "available" | "downloading" | "done" | "failed";
+    received: number;
+    detail: string;
+  };
+
   type Status = {
     error: string | null;
     connected: boolean;
     form: { error: string; sending: boolean } | null;
     participant: { code: string; fullName: string } | null;
     remainingMs: number | null;
+    files: SharedFile[];
+    panel: boolean;
   };
 
   let status = $state<Status | null>(null);
@@ -17,6 +28,23 @@
   let finished = $state(false);
 
   const recording = $derived(status?.remainingMs != null);
+  const pending = $derived(status?.files.some((f) => f.state !== "done") ?? false);
+
+  function megabytes(bytes: number): string {
+    return bytes < 1024 * 1024
+      ? `${Math.ceil(bytes / 1024)} KB`
+      : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  async function download(fileId: string) {
+    await invoke("download", { fileId });
+    await refresh();
+  }
+
+  async function togglePanel() {
+    await invoke("set_panel", { open: !status?.panel });
+    await refresh();
+  }
 
   function clock(ms: number): string {
     const total = Math.ceil(ms / 1000);
@@ -60,6 +88,34 @@
   });
 </script>
 
+{#snippet fileList()}
+  {#if status && status.files.length > 0}
+    <section>
+      <h2>Archivos del docente</h2>
+      <ul>
+        {#each status.files as f (f.id)}
+          <li>
+            <span class="name">{f.name} <small>{megabytes(f.size)}</small></span>
+            {#if f.state === "downloading"}
+              <small>Descargando… {Math.floor((f.received / Math.max(f.size, 1)) * 100)} %</small>
+            {:else if f.state === "done"}
+              <small>✓ Guardado{f.detail === f.name ? "" : ` como ${f.detail}`}</small>
+            {:else}
+              <button type="button" disabled={!status.connected} onclick={() => download(f.id)}>
+                Descargar
+              </button>
+            {/if}
+            {#if f.state === "failed"}<small class="error">{f.detail}</small>{/if}
+          </li>
+        {/each}
+      </ul>
+      <button type="button" class="plain" onclick={() => invoke("open_downloads")}>
+        Abrir carpeta de descargas
+      </button>
+    </section>
+  {/if}
+{/snippet}
+
 {#if !status}
   <main><p>Iniciando…</p></main>
 {:else if status.error}
@@ -102,12 +158,24 @@
       {status.participant ? `${status.participant.code} · ${status.participant.fullName}` : ""}
       {status.connected ? "" : " (sin conexión)"}
     </span>
+    {#if status.files.length > 0}
+      <button
+        type="button"
+        class="toggle"
+        onmousedown={(e) => e.stopPropagation()}
+        onclick={togglePanel}
+      >
+        Archivos ({status.files.length}) {status.panel ? "▲" : "▼"}
+      </button>
+    {/if}
   </header>
+  {#if status.panel}{@render fileList()}{/if}
 {:else if finished}
   <main>
     <h1>La sesión ha terminado</h1>
     <p>Ya no se está grabando su pantalla.</p>
-    <p>Esta ventana se cerrará sola.</p>
+    {#if !pending}<p>Esta ventana se cerrará sola.</p>{/if}
+    {@render fileList()}
   </main>
 {:else}
   <main>
@@ -117,6 +185,7 @@
       <p>{status.participant.code} · {status.participant.fullName}</p>
     {/if}
     <p>No se está grabando su pantalla.</p>
+    {@render fileList()}
   </main>
 {/if}
 
@@ -186,7 +255,7 @@
     font-weight: 600;
   }
   header {
-    height: 100vh;
+    height: 56px;
     display: flex;
     align-items: center;
     gap: 1rem;
@@ -194,6 +263,44 @@
     white-space: nowrap;
     overflow: hidden;
     cursor: move;
+  }
+  section {
+    width: min(34rem, 100%);
+    box-sizing: border-box;
+    padding: 0.5rem 0.8rem;
+    text-align: left;
+  }
+  h2 {
+    font-size: 1rem;
+    margin: 0.3rem 0;
+  }
+  ul {
+    list-style: none;
+    margin: 0 0 0.5rem;
+    padding: 0;
+    max-height: 11rem;
+    overflow-y: auto;
+  }
+  li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.3rem 0;
+    border-bottom: 1px solid #2c465c;
+  }
+  .name {
+    flex: 1;
+    min-width: 10rem;
+    overflow-wrap: anywhere;
+  }
+  section button,
+  .toggle {
+    font-size: 0.9rem;
+    padding: 0.3rem 0.7rem;
+  }
+  .plain {
+    background: #2c465c;
   }
   .grip {
     opacity: 0.6;
@@ -213,6 +320,7 @@
     font-variant-numeric: tabular-nums;
   }
   .who {
+    flex: 1;
     overflow: hidden;
     text-overflow: ellipsis;
   }

@@ -12,8 +12,17 @@
     captures: number | null;
   };
   type Outcome = { host: string; error: string | null };
+  type SentFile = {
+    id: string;
+    name: string;
+    size: number;
+    delivered: number;
+    failed: number;
+    total: number;
+  };
 
   let hosts = $state<Host[]>([]);
+  let files = $state<SentFile[]>([]);
   let port = $state(0);
   let fatal = $state("");
   let chosen = $state<string[]>([]);
@@ -48,9 +57,10 @@
 
   async function refresh() {
     try {
-      const view = await invoke<{ port: number; hosts: Host[] }>("overview");
+      const view = await invoke<{ port: number; hosts: Host[]; files: SentFile[] }>("overview");
       port = view.port;
       hosts = view.hosts;
+      files = view.files;
       fatal = "";
     } catch (e) {
       fatal = String(e);
@@ -65,10 +75,15 @@
     }
     busy = true;
     try {
-      const results = await invoke<Outcome[]>(command, {
+      const results = await invoke<Outcome[] | null>(command, {
         hosts: list.map((h) => h.host),
         ...args,
       });
+      // El docente canceló la elección del archivo.
+      if (results === null) {
+        notice = "";
+        return;
+      }
       const failed = results.filter((r) => r.error);
       notice = `${done}: ${results.length - failed.length} de ${results.length} equipo(s).`;
       problems = failed.map((r) => `${r.host}: ${r.error}`);
@@ -103,6 +118,20 @@
       `Ampliado ${extra} min`,
       targets.filter((h) => h.remainingMs != null),
     );
+
+  const sendFile = () =>
+    order(
+      "send_file",
+      {},
+      "Archivo enviado",
+      targets.filter((h) => h.connected),
+    );
+
+  function megabytes(bytes: number): string {
+    return bytes < 1024 * 1024
+      ? `${Math.ceil(bytes / 1024)} KB`
+      : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  }
 
   // Finalizar pide un segundo clic.
   function stop() {
@@ -172,6 +201,10 @@
         {confirmingStop ? "Confirmar: finalizar" : `Finalizar a ${scope}`}
       </button>
     </div>
+    <div class="card">
+      <h2>4. Archivos</h2>
+      <button disabled={busy} onclick={sendFile}>Enviar archivo a {scope}</button>
+    </div>
   </section>
 
   {#if notice}
@@ -216,6 +249,26 @@
         </tr>
       {:else}
         <tr><td colspan="7" class="empty">Esperando a que se conecten los equipos…</td></tr>
+      {/each}
+    </tbody>
+  </table>
+{/if}
+
+{#if files.length > 0}
+  <table>
+    <thead>
+      <tr><th>Archivo enviado</th><th>Tamaño</th><th>Descargado por</th></tr>
+    </thead>
+    <tbody>
+      {#each files as f (f.id)}
+        <tr>
+          <td>{f.name}</td>
+          <td class="number">{megabytes(f.size)}</td>
+          <td class="number">
+            {f.delivered} de {f.total}
+            {#if f.failed > 0}<span class="error">({f.failed} con error)</span>{/if}
+          </td>
+        </tr>
       {/each}
     </tbody>
   </table>

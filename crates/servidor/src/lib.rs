@@ -7,6 +7,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod evidence;
+pub mod files;
 pub mod keys;
 pub mod net;
 pub mod registration;

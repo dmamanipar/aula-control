@@ -1,5 +1,6 @@
 //! Canales QUIC: un stream bidireccional de control y streams unidireccionales de medios,
-//! todos abiertos por el agente. El TLS lo prepara `aula-seguridad`.
+//! abiertos por el agente, y un stream unidireccional por archivo, abierto por el
+//! servidor. El TLS lo prepara `aula-seguridad`.
 
 use std::io;
 use std::net::SocketAddr;
@@ -25,6 +26,8 @@ pub enum TransportError {
     Read(#[from] quinn::ReadError),
     #[error("escritura: {0}")]
     Write(#[from] quinn::WriteError),
+    #[error("la otra parte no recibió todo")]
+    Interrupted,
 }
 
 /// Construye un mensaje.
@@ -56,7 +59,8 @@ pub fn server_endpoint(tls: rustls::ServerConfig, address: SocketAddr) -> io::Re
 pub fn client_endpoint(tls: rustls::ClientConfig, server: SocketAddr) -> io::Result<Endpoint> {
     let crypto = QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
     let mut config = ClientConfig::new(Arc::new(crypto));
-    config.transport_config(transport(0, 0));
+    // El servidor solo abre streams para entregar archivos pedidos.
+    config.transport_config(transport(0, 4));
     let local: SocketAddr = if server.is_ipv4() {
         (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
@@ -89,6 +93,19 @@ impl FramedSend {
         let bytes = encode(message, self.channel)?;
         self.stream.write_all(&bytes).await?;
         Ok(())
+    }
+
+    pub fn set_priority(&self, priority: i32) -> Result<(), quinn::ClosedStream> {
+        self.stream.set_priority(priority)
+    }
+
+    /// Cierra el stream y espera a que la otra parte confirme todos los bytes.
+    pub async fn finish(mut self) -> Result<(), TransportError> {
+        let _ = self.stream.finish();
+        match self.stream.stopped().await {
+            Ok(None) => Ok(()),
+            _ => Err(TransportError::Interrupted),
+        }
     }
 }
 

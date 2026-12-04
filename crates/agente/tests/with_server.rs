@@ -7,10 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aula_agente::{run, Command, Settings, Status};
+use aula_agente::{run, Command, FileState, Settings, Status};
 use aula_captura::{Capturador, ErrorCaptura, Frame, Geometria};
 use aula_protocolo::quic;
 use aula_seguridad::Ca;
+use aula_servidor::files::Delivery;
 use aula_servidor::net::Hub;
 use aula_servidor::sessions::SessionParams;
 use aula_servidor::{evidence, Server};
@@ -75,17 +76,15 @@ struct Student {
 }
 
 fn start_agent(ca: &Ca, address: SocketAddr, blocked: std::ops::Range<u8>) -> Student {
-    let tls = ca.issue_agent("pc-01").unwrap().client_tls().unwrap();
+    start_with(ca, "pc-01", Settings::new(address), blocked)
+}
+
+fn start_with(ca: &Ca, host: &str, settings: Settings, blocked: std::ops::Range<u8>) -> Student {
+    let tls = ca.issue_agent(host).unwrap().client_tls().unwrap();
     let (commands, command_rx) = mpsc::channel(4);
     let (status_tx, status) = watch::channel(Status::default());
     let screen = Box::new(FakeScreen { taken: 0, blocked });
-    tokio::spawn(run(
-        tls,
-        Settings::new(address),
-        screen,
-        command_rx,
-        status_tx,
-    ));
+    tokio::spawn(run(tls, settings, screen, command_rx, status_tx));
     Student { commands, status }
 }
 
@@ -229,4 +228,116 @@ async fn without_network_it_stops_when_the_local_clock_expires() {
     student.until("fin local", |s| s.recording.is_none()).await;
     let late = tokio::time::Instant::now().saturating_duration_since(ends_at);
     assert!(late <= Duration::from_secs(5), "{late:?}");
+}
+
+fn downloading_to(address: SocketAddr, folder: &Path) -> Settings {
+    let mut settings = Settings::new(address);
+    settings.downloads = Some(folder.to_owned());
+    settings
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_downloaded_only_when_the_student_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::create(&dir.path().join("pki")).unwrap();
+    let running = start_server(&ca, dir.path(), "127.0.0.1:0".parse().unwrap()).await;
+    let address = running.endpoint.local_addr().unwrap();
+    let downloads = dir.path().join("descargas");
+    let mut student = start_with(&ca, "pc-01", downloading_to(address, &downloads), 0..0);
+    let other_folder = dir.path().join("otro");
+    let mut other = start_with(&ca, "pc-02", downloading_to(address, &other_folder), 0..0);
+    student.until("conexión", |s| s.connected).await;
+    other.until("conexión", |s| s.connected).await;
+
+    // Mayor que un bloque y que la ventana de progreso.
+    let content: Vec<u8> = (0..3_500_000_u32).map(|i| (i % 251) as u8).collect();
+    let source = dir.path().join("Guía de práctica.bin");
+    std::fs::write(&source, &content).unwrap();
+    let hosts = ["pc-01".to_owned(), "pc-09".to_owned()];
+    let (info, missing) = running.hub.offer_file(&hosts, &source).await.unwrap();
+    assert_eq!(missing, ["pc-09".to_owned()]);
+    // El original cambia después: se entrega la copia.
+    std::fs::write(&source, "otra cosa").unwrap();
+
+    let status = student.until("oferta", |s| !s.files.is_empty()).await;
+    assert_eq!(status.files[0].name, "Guía de práctica.bin");
+    assert_eq!(status.files[0].size, content.len() as u64);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!downloads.exists(), "no debe descargarse solo");
+    assert!(other.status.borrow().files.is_empty());
+
+    // Quien no recibió la oferta no puede obtenerlo, ni siquiera sabiendo el id.
+    let command = Command::Download {
+        file_id: info.id.clone(),
+    };
+    other.commands.send(command.clone()).await.unwrap();
+
+    // Descarga a medias de un intento anterior: se reanuda.
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::write(
+        downloads.join(format!(".{}.part", info.id)),
+        &content[..1_000_000],
+    )
+    .unwrap();
+    student.commands.send(command).await.unwrap();
+    let status = student
+        .until("descarga", |s| {
+            matches!(s.files[0].state, FileState::Done { .. })
+        })
+        .await;
+    let FileState::Done { path } = &status.files[0].state else {
+        unreachable!()
+    };
+    assert_eq!(path, &downloads.join("Guía de práctica.bin"));
+    assert_eq!(std::fs::read(path).unwrap(), content);
+    assert!(!other_folder.exists());
+
+    for _ in 0..50 {
+        let files = running.hub.files().await;
+        if files[0].hosts.get("pc-01") == Some(&Delivery::Delivered) {
+            assert_eq!(files[0].hosts.len(), 1);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("el servidor no anotó la entrega");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_partial_download_is_rejected_and_can_be_retried() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::create(&dir.path().join("pki")).unwrap();
+    let running = start_server(&ca, dir.path(), "127.0.0.1:0".parse().unwrap()).await;
+    let address = running.endpoint.local_addr().unwrap();
+    let downloads = dir.path().join("descargas");
+    let mut student = start_with(&ca, "pc-01", downloading_to(address, &downloads), 0..0);
+    student.until("conexión", |s| s.connected).await;
+    let source = dir.path().join("datos.txt");
+    std::fs::write(&source, "contenido correcto").unwrap();
+    let (info, _) = running
+        .hub
+        .offer_file(&["pc-01".to_owned()], &source)
+        .await
+        .unwrap();
+    student.until("oferta", |s| !s.files.is_empty()).await;
+
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::write(downloads.join(format!(".{}.part", info.id)), "BASURA").unwrap();
+    let command = Command::Download { file_id: info.id };
+    student.commands.send(command.clone()).await.unwrap();
+    student
+        .until("rechazo", |s| {
+            matches!(s.files[0].state, FileState::Failed { .. })
+        })
+        .await;
+    assert!(!downloads.join("datos.txt").exists());
+
+    student.commands.send(command).await.unwrap();
+    student
+        .until("segundo intento", |s| {
+            matches!(s.files[0].state, FileState::Done { .. })
+        })
+        .await;
+    let saved = std::fs::read_to_string(downloads.join("datos.txt")).unwrap();
+    assert_eq!(saved, "contenido correcto");
 }

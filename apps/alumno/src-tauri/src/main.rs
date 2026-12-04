@@ -1,7 +1,7 @@
 //! Ventana del alumno. Dueño: `consola-ui`.
 //!
 //! La ventana cambia según lo que ordene el servidor: espera, formulario a pantalla
-//! completa o barra de grabación. Al terminar una sesión se oculta sola; el agente sigue
+//! completa o barra de grabación (que se despliega para mostrar los archivos). Al terminar una sesión se oculta sola; el agente sigue
 //! conectado y la vuelve a mostrar cuando el docente pida algo. Esto se decide aquí y no en la parte web.
 //!
 //! Límite: un alumno puede terminar el proceso desde el administrador de tareas.
@@ -14,9 +14,10 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use aula_agente::{Command, Settings, Status};
+use aula_agente::{Command, FileState, Settings, Status};
 use aula_seguridad::Identity;
 use serde::Serialize;
 use tauri::{LogicalSize, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
@@ -26,6 +27,19 @@ struct Shared {
     commands: mpsc::Sender<Command>,
     status: watch::Receiver<Status>,
     error: Option<String>,
+    downloads: PathBuf,
+    /// Lista de archivos desplegada bajo la franja de grabación.
+    panel: AtomicBool,
+}
+
+#[derive(Serialize)]
+struct FileView {
+    id: String,
+    name: String,
+    size: u64,
+    state: &'static str,
+    received: u64,
+    detail: String,
 }
 
 #[derive(Serialize)]
@@ -49,12 +63,39 @@ struct View {
     form: Option<FormView>,
     participant: Option<ParticipantView>,
     remaining_ms: Option<u64>,
+    files: Vec<FileView>,
+    panel: bool,
 }
 
 #[tauri::command]
 fn get_status(shared: tauri::State<'_, Shared>) -> View {
     let status = shared.status.borrow().clone();
+    let files = status
+        .files
+        .into_iter()
+        .map(|f| {
+            let (state, received, detail) = match f.state {
+                FileState::Available => ("available", 0, String::new()),
+                FileState::Downloading { received } => ("downloading", received, String::new()),
+                FileState::Done { path } => {
+                    let saved = path.file_name().unwrap_or_default().to_string_lossy();
+                    ("done", f.size, saved.into_owned())
+                }
+                FileState::Failed { reason } => ("failed", 0, reason),
+            };
+            FileView {
+                id: f.id,
+                name: f.name,
+                size: f.size,
+                state,
+                received,
+                detail,
+            }
+        })
+        .collect();
     View {
+        files,
+        panel: shared.panel.load(Ordering::Relaxed),
         error: shared.error.clone(),
         connected: status.connected,
         form: status.form.map(|f| FormView {
@@ -80,6 +121,34 @@ fn submit(shared: tauri::State<'_, Shared>, code: String, full_name: String) {
     let _ = shared
         .commands
         .try_send(Command::Submit { code, full_name });
+}
+
+#[tauri::command]
+fn download(shared: tauri::State<'_, Shared>, file_id: String) {
+    let _ = shared.commands.try_send(Command::Download { file_id });
+}
+
+#[tauri::command]
+fn set_panel(shared: tauri::State<'_, Shared>, open: bool) {
+    shared.panel.store(open, Ordering::Relaxed);
+}
+
+/// Solo abre la carpeta: lo descargado nunca se ejecuta desde aquí.
+#[tauri::command]
+fn open_downloads(shared: tauri::State<'_, Shared>) -> Result<(), String> {
+    std::fs::create_dir_all(&shared.downloads).map_err(|e| e.to_string())?;
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(&shared.downloads)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Permite arrastrar la franja de grabación para que no tape lo que el alumno usa.
@@ -176,7 +245,23 @@ fn mode_of(status: &Status) -> Mode {
     }
 }
 
-fn apply(window: &WebviewWindow, mode: Mode, chosen: Option<(i32, i32)>) -> tauri::Result<()> {
+/// Tamaño de la ventana en espera y en grabación, según haya archivos que mostrar.
+fn size_of(mode: Mode, files: bool, panel: bool) -> LogicalSize<f64> {
+    match mode {
+        Mode::Idle if files => LogicalSize::new(480.0, 460.0),
+        Mode::Idle => LogicalSize::new(440.0, 240.0),
+        Mode::Form => LogicalSize::new(640.0, 520.0),
+        Mode::Recording if panel => LogicalSize::new(620.0, 320.0),
+        Mode::Recording => LogicalSize::new(620.0, 56.0),
+    }
+}
+
+fn apply(
+    window: &WebviewWindow,
+    mode: Mode,
+    chosen: Option<(i32, i32)>,
+    files: bool,
+) -> tauri::Result<()> {
     let locked = !test_mode();
     window.set_fullscreen(false)?;
     window.set_decorations(mode != Mode::Recording)?;
@@ -186,19 +271,19 @@ fn apply(window: &WebviewWindow, mode: Mode, chosen: Option<(i32, i32)>) -> taur
     window.set_always_on_top(mode != Mode::Idle && locked)?;
     match mode {
         Mode::Idle => {
-            window.set_size(LogicalSize::new(440.0, 240.0))?;
+            window.set_size(size_of(mode, files, false))?;
             window.center()?;
         }
         Mode::Form => {
             window.unminimize()?;
-            window.set_size(LogicalSize::new(640.0, 520.0))?;
+            window.set_size(size_of(mode, files, false))?;
             window.center()?;
             window.set_fullscreen(locked)?;
             window.set_focus()?;
         }
         Mode::Recording => {
             window.unminimize()?;
-            window.set_size(LogicalSize::new(620.0, 56.0))?;
+            window.set_size(size_of(mode, files, false))?;
             if let Some((x, y)) = chosen {
                 // Donde la dejó el alumno la última vez.
                 window.set_position(PhysicalPosition::new(x, y))?;
@@ -235,11 +320,23 @@ async fn supervise(window: WebviewWindow, status: watch::Receiver<Status>) {
     let mut chosen = None;
     let mut previous = None;
     let mut hide_at: Option<tokio::time::Instant> = None;
+    let mut offered = 0;
+    let mut expanded = false;
     loop {
         tick.tick().await;
-        let wanted = mode_of(&status.borrow());
+        let (wanted, count, unread) = {
+            let status = status.borrow();
+            let unread = status
+                .files
+                .iter()
+                .any(|f| !matches!(f.state, FileState::Done { .. }));
+            (mode_of(&status), status.files.len(), unread)
+        };
+        let arrived = count > offered;
+        offered = count;
+        let panel = &window.state::<Shared>().inner().panel;
         let result = if wanted == current {
-            let recovered = if current == Mode::Recording {
+            let recovered = if current == Mode::Recording && !expanded {
                 recover_bar(&window, &mut previous).map(|()| {
                     chosen = previous.map(|bar| (bar.x, bar.y));
                 })
@@ -252,10 +349,36 @@ async fn supervise(window: WebviewWindow, status: watch::Receiver<Status>) {
             hide_at = finished.then(|| tokio::time::Instant::now() + FAREWELL);
             current = wanted;
             previous = None;
-            apply(&window, wanted, chosen)
+            panel.store(false, Ordering::Relaxed);
+            expanded = false;
+            apply(&window, wanted, chosen, count > 0)
         };
+        // Desplegar o recoger la lista bajo la franja, y avisar de archivos nuevos.
+        let result = result.and_then(|()| {
+            let open = current == Mode::Recording && panel.load(Ordering::Relaxed);
+            if open != expanded {
+                expanded = open;
+                previous = None;
+                window.set_size(size_of(current, count > 0, open))?;
+                if let (false, Some((x, y))) = (open, chosen) {
+                    window.set_position(PhysicalPosition::new(x, y))?;
+                }
+            }
+            if arrived && current == Mode::Idle {
+                hide_at = None;
+                window.set_size(size_of(current, true, false))?;
+                window.unminimize()?;
+                window.show()?;
+            }
+            Ok(())
+        });
         // Solo sin grabación ni formulario: el indicador nunca se oculta mientras se graba.
         let result = result.and_then(|()| {
+            // Con archivos sin descargar la ventana sigue a la vista; el plazo vuelve
+            // a contar desde la última descarga.
+            if unread && hide_at.is_some() {
+                hide_at = Some(tokio::time::Instant::now() + FAREWELL);
+            }
             if hide_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
                 hide_at = None;
                 window.hide()?;
@@ -293,6 +416,7 @@ fn configuration() -> Result<(PathBuf, SocketAddr), String> {
 fn start_agent(
     commands: mpsc::Receiver<Command>,
     status: watch::Sender<Status>,
+    downloads: PathBuf,
 ) -> Result<(), String> {
     let (directory, address) = configuration()?;
     let tls = Identity::load(&directory)
@@ -301,7 +425,8 @@ fn start_agent(
     let capturer = aula_captura::capturador_del_sistema()
         .map_err(|e| format!("captura de pantalla no disponible: {e:?}"))?;
     tauri::async_runtime::spawn(async move {
-        let settings = Settings::new(address);
+        let mut settings = Settings::new(address);
+        settings.downloads = Some(downloads);
         if let Err(e) = aula_agente::run(tls, settings, capturer, commands, status).await {
             eprintln!("agente detenido: {e}");
         }
@@ -327,11 +452,17 @@ fn main() {
     }
     let result = builder
         .setup(move |app| {
-            let error = start_agent(command_rx, status_tx).err();
+            let downloads = std::env::var_os("AULA_DESCARGAS")
+                .filter(|_| test_mode())
+                .map(PathBuf::from)
+                .unwrap_or(app.path().download_dir()?.join("Aula Control"));
+            let error = start_agent(command_rx, status_tx, downloads.clone()).err();
             app.manage(Shared {
                 commands,
                 status: status.clone(),
                 error,
+                downloads,
+                panel: AtomicBool::new(false),
             });
             if let Some(window) = app.get_webview_window("main") {
                 tauri::async_runtime::spawn(supervise(window, status));
@@ -350,7 +481,14 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_status, submit, drag])
+        .invoke_handler(tauri::generate_handler![
+            get_status,
+            submit,
+            drag,
+            download,
+            set_panel,
+            open_downloads
+        ])
         .run(tauri::generate_context!());
     if let Err(e) = result {
         eprintln!("no se pudo abrir la ventana: {e}");

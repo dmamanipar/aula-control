@@ -7,6 +7,8 @@
 
 mod agent;
 mod capture;
+mod files;
 mod link;
 
 pub use agent::{run, Command, Form, Participant, Recording, Settings, Status};
+pub use files::{FileItem, FileState};

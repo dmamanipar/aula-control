@@ -10,9 +10,11 @@ aula-captura = { path = "../captura" }
 aula-protocolo = { path = "../protocolo" }
 aula-seguridad = { path = "../seguridad" }
 aula-video = { path = "../video" }
+hex = "0.4"
+sha2 = "0.10"
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util"] }
 tracing = "0.1"
 
 [dev-dependencies]

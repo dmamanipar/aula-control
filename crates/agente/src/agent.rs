@@ -1,17 +1,20 @@
 //! Estado del agente. El servidor manda; el reloj local solo detiene la grabación
 //! si deja de llegar el aviso (F-001, C10).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use aula_captura::Capturador;
+use aula_protocolo::quic::FramedRecv;
 use aula_protocolo::v1::{self, capture_gap::Cause, envelope::Body};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::warn;
 
 use crate::capture::{self, now_ms, Shot};
+use crate::files::{self, Expected, FileItem, FileState, Update};
 use crate::link::{self, Event, Outbox};
 
 /// Margen sobre el reloj local para que el aviso del servidor llegue antes (máx. 5 s).
@@ -19,9 +22,11 @@ const DEADLINE_GRACE: Duration = Duration::from_secs(3);
 const RESEND_AFTER: Duration = Duration::from_secs(30);
 const HOUSEKEEPING: Duration = Duration::from_millis(250);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Settings {
     pub server: SocketAddr,
+    /// Carpeta donde se guardan los archivos que el alumno descarga.
+    pub downloads: Option<PathBuf>,
     /// Capturas sin acuse que se conservan en memoria durante un corte.
     pub max_pending: usize,
     pub max_pending_bytes: usize,
@@ -31,6 +36,7 @@ impl Settings {
     pub fn new(server: SocketAddr) -> Self {
         Self {
             server,
+            downloads: None,
             max_pending: 120,
             max_pending_bytes: 96 * 1024 * 1024,
         }
@@ -66,11 +72,20 @@ pub struct Status {
     pub form: Option<Form>,
     pub participant: Option<Participant>,
     pub recording: Option<Recording>,
+    /// En orden de llegada.
+    pub files: Vec<FileItem>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Command {
-    Submit { code: String, full_name: String },
+    Submit {
+        code: String,
+        full_name: String,
+    },
+    /// El alumno pide un archivo de la lista.
+    Download {
+        file_id: String,
+    },
 }
 
 struct Session {
@@ -93,6 +108,12 @@ struct Gap {
     detail: String,
 }
 
+fn interrupted() -> FileState {
+    FileState::Failed {
+        reason: "Se interrumpió. Vuelva a pulsar Descargar.".to_owned(),
+    }
+}
+
 fn millis(ms: i64) -> Duration {
     Duration::from_millis(u64::try_from(ms).unwrap_or(0))
 }
@@ -108,6 +129,8 @@ struct Agent {
     open_gap: Option<Gap>,
     /// Huecos cerrados que esperan conexión.
     gaps: Vec<v1::CaptureGap>,
+    offers: HashMap<String, Expected>,
+    progress: mpsc::Sender<(String, Update)>,
 }
 
 impl Agent {
@@ -260,6 +283,11 @@ impl Agent {
     fn on_message(&mut self, body: Body) {
         match body {
             Body::ServerWelcome(welcome) => {
+                // El servidor vuelve a enviar las ofertas vigentes tras la bienvenida.
+                self.status.send_modify(|st| {
+                    st.files
+                        .retain(|f| matches!(f.state, FileState::Done { .. }));
+                });
                 let participant = welcome.participant.map(|p| Participant {
                     code: p.code,
                     full_name: p.full_name,
@@ -325,12 +353,117 @@ impl Agent {
                 self.pending
                     .retain(|p| p.capture.seq != ack.seq || p.capture.session_id != ack.session_id);
             }
+            Body::FileOffer(offer) => self.on_offer(offer),
+            Body::FileError(error) => self.set_file(
+                &error.file_id,
+                FileState::Failed {
+                    reason: error.reason,
+                },
+            ),
             _ => {}
         }
     }
 
+    fn on_offer(&mut self, offer: v1::FileOffer) {
+        let Some(name) = files::safe_name(&offer.name).map(str::to_owned) else {
+            warn!("archivo con nombre no admitido: {:?}", offer.name);
+            return;
+        };
+        if !files::valid_id(&offer.file_id) {
+            return;
+        }
+        let expected = Expected {
+            name: name.clone(),
+            size: offer.size,
+            sha256: offer.sha256,
+        };
+        self.offers.insert(offer.file_id.clone(), expected);
+        self.status.send_modify(|st| {
+            if !st.files.iter().any(|f| f.id == offer.file_id) {
+                st.files.push(FileItem {
+                    id: offer.file_id,
+                    name,
+                    size: offer.size,
+                    state: FileState::Available,
+                });
+            }
+        });
+    }
+
+    fn set_file(&mut self, id: &str, state: FileState) {
+        self.status.send_modify(|st| {
+            if let Some(file) = st.files.iter_mut().find(|f| f.id == id) {
+                // Un aviso atrasado no deshace una descarga terminada.
+                if !matches!(file.state, FileState::Done { .. }) {
+                    file.state = state;
+                }
+            }
+        });
+    }
+
+    fn download(&mut self, id: String) {
+        let idle = self.status.borrow().files.iter().any(|f| {
+            f.id == id && matches!(f.state, FileState::Available | FileState::Failed { .. })
+        });
+        let (true, Some(expected)) = (idle, self.offers.get(&id)) else {
+            return;
+        };
+        let Some(folder) = &self.settings.downloads else {
+            let reason = "No hay carpeta de descargas".to_owned();
+            self.set_file(&id, FileState::Failed { reason });
+            return;
+        };
+        let offset = files::resume_offset(folder, &id, expected.size);
+        let request = v1::FileRequest {
+            file_id: id.clone(),
+            offset,
+        };
+        let state = if self.control(Body::FileRequest(request)) {
+            FileState::Downloading { received: offset }
+        } else {
+            FileState::Failed {
+                reason: "Sin conexión con el servidor".to_owned(),
+            }
+        };
+        self.set_file(&id, state);
+    }
+
+    fn on_file_stream(&self, recv: FramedRecv) {
+        let Some(folder) = self.settings.downloads.clone() else {
+            return;
+        };
+        let wanted: HashMap<String, Expected> = self
+            .status
+            .borrow()
+            .files
+            .iter()
+            .filter(|f| matches!(f.state, FileState::Downloading { .. }))
+            .filter_map(|f| Some((f.id.clone(), self.offers.get(&f.id)?.clone())))
+            .collect();
+        tokio::spawn(files::receive(recv, wanted, folder, self.progress.clone()));
+    }
+
+    fn on_progress(&mut self, id: &str, update: Update) {
+        let state = match update {
+            Update::Received(received) => FileState::Downloading { received },
+            Update::Done(path) => FileState::Done { path },
+            Update::Interrupted => interrupted(),
+            Update::Rejected(reason) => {
+                self.control(Body::FileError(v1::FileError {
+                    file_id: id.to_owned(),
+                    reason: reason.clone(),
+                }));
+                FileState::Failed { reason }
+            }
+        };
+        self.set_file(id, state);
+    }
+
     fn on_command(&mut self, command: Command) {
-        let Command::Submit { code, full_name } = command;
+        let (code, full_name) = match command {
+            Command::Submit { code, full_name } => (code, full_name),
+            Command::Download { file_id } => return self.download(file_id),
+        };
         if self.status.borrow().form.is_none() {
             return;
         }
@@ -351,6 +484,7 @@ impl Agent {
     fn on_link(&mut self, event: Event) {
         match event {
             Event::Connected(outbox) => self.outbox = Some(outbox),
+            Event::File(recv) => self.on_file_stream(recv),
             Event::Message(message) => {
                 if let Some(body) = message.body {
                     self.on_message(body);
@@ -360,6 +494,11 @@ impl Agent {
                 self.outbox = None;
                 self.status.send_modify(|st| {
                     st.connected = false;
+                    for file in &mut st.files {
+                        if matches!(file.state, FileState::Downloading { .. }) {
+                            file.state = interrupted();
+                        }
+                    }
                     if let Some(form) = st.form.as_mut() {
                         form.sending = false;
                     }
@@ -380,6 +519,7 @@ pub async fn run(
     let (requests, mut shots) = capture::spawn(capturer)?;
     let (events_tx, mut events) = mpsc::channel(16);
     let link = tokio::spawn(link::maintain(tls, settings.server, events_tx));
+    let (progress, mut downloads) = mpsc::channel(32);
     let mut agent = Agent {
         settings,
         status,
@@ -389,6 +529,8 @@ pub async fn run(
         pending: VecDeque::new(),
         open_gap: None,
         gaps: Vec::new(),
+        offers: HashMap::new(),
+        progress,
     };
     let mut housekeeping = tokio::time::interval(HOUSEKEEPING);
 
@@ -400,6 +542,7 @@ pub async fn run(
                 None => break,
             },
             Some(event) = events.recv() => agent.on_link(event),
+            Some((id, update)) = downloads.recv() => agent.on_progress(&id, update),
             Some(shot) = shots.recv() => agent.on_shot(shot),
             () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
                 if let Some(s) = agent.session.as_mut() {

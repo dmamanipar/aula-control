@@ -6,7 +6,8 @@
 //! El cerrojo de [`Hub`] se mantiene mientras se cambia el estado y se encola el aviso,
 //! para que un agente nunca reciba órdenes en un orden distinto al aplicado.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,9 +17,11 @@ use aula_protocolo::v1::{
 };
 use aula_protocolo::Channel;
 use quinn::{Connection, Endpoint, Incoming, VarInt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{mpsc, Mutex};
 use tracing::{info, warn};
 
+use crate::files::{self, Delivery, FileInfo, Offer};
 use crate::registration::Participant;
 use crate::sessions::{CaptureInput, SessionParams};
 use crate::{now_ms, Server, ServerError, Session};
@@ -27,6 +30,7 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOCK_PERIOD: Duration = Duration::from_millis(200);
 const RESYNC_PERIOD: Duration = Duration::from_secs(20);
 const OUTBOX: usize = 64;
+const FILE_BLOCK: usize = 256 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
@@ -34,8 +38,17 @@ pub enum CommandError {
     NotConnected(String),
     #[error("el equipo {0} tiene el formulario sin completar")]
     PendingForm(String),
+    #[error("no se pudo preparar el archivo: {0}")]
+    File(std::io::Error),
     #[error(transparent)]
     Server(#[from] ServerError),
+}
+
+/// Archivo ofrecido y su situación en cada equipo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStatus {
+    pub info: FileInfo,
+    pub hosts: BTreeMap<String, Delivery>,
 }
 
 /// Estado de un equipo para la consola.
@@ -76,6 +89,8 @@ struct State {
     /// Equipos a los que se pidió el formulario y aún no lo completaron.
     pending_forms: HashSet<String>,
     next_generation: u64,
+    /// En orden de envío.
+    offers: Vec<Offer>,
 }
 
 impl State {
@@ -83,6 +98,10 @@ impl State {
         if let Some(agent) = self.agents.get(host) {
             agent.send(0, body);
         }
+    }
+
+    fn offer(&mut self, file_id: &str) -> Option<&mut Offer> {
+        self.offers.iter_mut().find(|o| o.info.id == file_id)
     }
 }
 
@@ -291,6 +310,10 @@ impl Hub {
         if state.pending_forms.contains(host) {
             agent.send(0, Body::RegistrationRequest(RegistrationRequest::default()));
         }
+        // El agente descarta las que ya conoce.
+        for offer in state.offers.iter().filter(|o| o.hosts.contains_key(host)) {
+            agent.send(0, Body::FileOffer(offer.message()));
+        }
         if let Some(old) = state.agents.insert(host.to_owned(), agent) {
             old.connection
                 .close(VarInt::from_u32(3), b"reemplazada por otra conexion");
@@ -299,7 +322,7 @@ impl Hub {
     }
 
     async fn handle(
-        &self,
+        self: &Arc<Self>,
         host: &str,
         generation: u64,
         message: Envelope,
@@ -326,9 +349,71 @@ impl Hub {
                     warn!(%host, "hueco no anotado: {e}");
                 }
             }
+            Some(Body::FileRequest(request)) => {
+                self.requested(host, generation, request).await;
+            }
+            // El agente rechazó lo recibido (huella o tamaño).
+            Some(Body::FileError(error)) => {
+                warn!(%host, "descarga fallida: {}", error.reason);
+                self.mark(host, &error.file_id, Delivery::Failed).await;
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    async fn mark(&self, host: &str, file_id: &str, delivery: Delivery) {
+        let mut state = self.state.lock().await;
+        if let Some(entry) = state.offer(file_id).and_then(|o| o.hosts.get_mut(host)) {
+            *entry = delivery;
+        }
+    }
+
+    /// Solo se entrega a quien se le ofreció el archivo.
+    async fn requested(self: &Arc<Self>, host: &str, generation: u64, request: v1::FileRequest) {
+        let mut state = self.state.lock().await;
+        let Some(connection) = state
+            .agents
+            .get(host)
+            .filter(|a| a.generation == generation)
+            .map(|a| a.connection.clone())
+        else {
+            return;
+        };
+        let offered = state.offer(&request.file_id).and_then(|offer| {
+            if request.offset > offer.info.size {
+                return None;
+            }
+            let entry = offer.hosts.get_mut(host)?;
+            *entry = Delivery::Sending;
+            Some((offer.info.clone(), offer.copy.clone()))
+        });
+        let Some((info, copy)) = offered else {
+            warn!(%host, "pidió un archivo que no se le ofreció");
+            let error = v1::FileError {
+                file_id: request.file_id,
+                reason: "El archivo ya no está disponible".to_owned(),
+            };
+            state.send(host, Body::FileError(error));
+            return;
+        };
+        drop(state);
+        let hub = self.clone();
+        let host = host.to_owned();
+        tokio::spawn(async move {
+            let result = transfer(&connection, &info, &copy, request.offset).await;
+            let delivery = match result {
+                Ok(()) => {
+                    info!(%host, file = %info.name, "archivo entregado");
+                    Delivery::Delivered
+                }
+                Err(e) => {
+                    warn!(%host, file = %info.name, "envío interrumpido: {e}");
+                    Delivery::Failed
+                }
+            };
+            hub.mark(&host, &info.id, delivery).await;
+        });
     }
 
     async fn submit(
@@ -524,6 +609,51 @@ impl Hub {
         Ok(session)
     }
 
+    /// Copia el archivo y lo ofrece a los equipos conectados de `hosts`.
+    /// Devuelve los que no estaban conectados.
+    pub async fn offer_file(
+        &self,
+        hosts: &[String],
+        source: &Path,
+    ) -> Result<(FileInfo, Vec<String>), CommandError> {
+        let folder = self.server.data_dir().join("archivos");
+        let source = source.to_owned();
+        let (info, copy) = tokio::task::spawn_blocking(move || files::import(&source, &folder))
+            .await
+            .map_err(|e| CommandError::File(std::io::Error::other(e)))?
+            .map_err(CommandError::File)?;
+        let mut state = self.state.lock().await;
+        let (connected, missing): (Vec<String>, Vec<String>) = hosts
+            .iter()
+            .cloned()
+            .partition(|h| state.agents.contains_key(h));
+        let offer = Offer {
+            info: info.clone(),
+            copy,
+            hosts: connected
+                .iter()
+                .map(|h| (h.clone(), Delivery::Offered))
+                .collect(),
+        };
+        for host in &connected {
+            state.send(host, Body::FileOffer(offer.message()));
+        }
+        state.offers.push(offer);
+        Ok((info, missing))
+    }
+
+    pub async fn files(&self) -> Vec<FileStatus> {
+        let state = self.state.lock().await;
+        state
+            .offers
+            .iter()
+            .map(|o| FileStatus {
+                info: o.info.clone(),
+                hosts: o.hosts.clone(),
+            })
+            .collect()
+    }
+
     /// Equipos conectados o con una sesión viva.
     pub async fn hosts(&self) -> Result<Vec<HostStatus>, ServerError> {
         let state = self.state.lock().await;
@@ -553,4 +683,42 @@ impl Hub {
         }
         Ok(out)
     }
+}
+
+/// Envía un archivo por su propio stream y espera a que el equipo lo reciba entero.
+async fn transfer(
+    connection: &Connection,
+    info: &FileInfo,
+    copy: &Path,
+    mut offset: u64,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut file = tokio::fs::File::open(copy).await?;
+    file.seek(std::io::SeekFrom::Start(offset)).await?;
+    let stream = connection.open_uni().await?;
+    // Las capturas y las órdenes van antes que los archivos.
+    stream.set_priority(-1)?;
+    let mut send = FramedSend::new(stream, Channel::File);
+    let mut block = vec![0; FILE_BLOCK];
+    loop {
+        let read = file.read(&mut block).await?;
+        if read == 0 {
+            break;
+        }
+        let chunk = v1::FileChunk {
+            file_id: info.id.clone(),
+            offset,
+            data: block[..read].to_vec(),
+        };
+        send.send(&quic::envelope(0, now_ms(), Body::FileChunk(chunk)))
+            .await?;
+        offset += read as u64;
+    }
+    let done = v1::FileDone {
+        file_id: info.id.clone(),
+        sha256: info.sha256.clone(),
+    };
+    send.send(&quic::envelope(0, now_ms(), Body::FileDone(done)))
+        .await?;
+    send.finish().await?;
+    Ok(())
 }

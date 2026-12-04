@@ -15,11 +15,13 @@ use std::sync::Arc;
 
 use aula_protocolo::quic;
 use aula_seguridad::Identity;
+use aula_servidor::files::Delivery;
 use aula_servidor::net::{CommandError, Hub};
 use aula_servidor::sessions::SessionParams;
 use aula_servidor::Server;
 use serde::Serialize;
 use tauri::{Manager, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
 
 const ACTOR: &str = "docente";
 const DEFAULT_ADDRESS: &str = "0.0.0.0:9500";
@@ -53,6 +55,17 @@ struct HostView {
 struct Overview {
     port: u16,
     hosts: Vec<HostView>,
+    files: Vec<FileView>,
+}
+
+#[derive(Serialize)]
+struct FileView {
+    id: String,
+    name: String,
+    size: u64,
+    delivered: usize,
+    failed: usize,
+    total: usize,
 }
 
 /// Resultado de una orden aplicada a un equipo.
@@ -70,8 +83,26 @@ fn running<'a>(shared: &'a tauri::State<'_, Shared>) -> Result<&'a Running, Stri
 async fn overview(shared: tauri::State<'_, Shared>) -> Result<Overview, String> {
     let app = running(&shared)?;
     let hosts = app.hub.hosts().await.map_err(|e| e.to_string())?;
+    let files = app
+        .hub
+        .files()
+        .await
+        .into_iter()
+        .map(|f| {
+            let count = |wanted| f.hosts.values().filter(|d| **d == wanted).count();
+            FileView {
+                delivered: count(Delivery::Delivered),
+                failed: count(Delivery::Failed),
+                total: f.hosts.len(),
+                id: f.info.id,
+                name: f.info.name,
+                size: f.info.size,
+            }
+        })
+        .collect();
     Ok(Overview {
         port: app.port,
+        files,
         hosts: hosts
             .into_iter()
             .map(|h| {
@@ -175,6 +206,47 @@ async fn stop_sessions(
     Ok(out)
 }
 
+/// El docente elige el archivo en el diálogo del sistema. `None` si lo cancela.
+/// `path` solo se admite en compilaciones de depuración, para las pruebas.
+#[tauri::command]
+async fn send_file(
+    app: tauri::AppHandle,
+    shared: tauri::State<'_, Shared>,
+    hosts: Vec<String>,
+    path: Option<PathBuf>,
+) -> Result<Option<Vec<Outcome>>, String> {
+    let running = running(&shared)?;
+    let chosen = match path.filter(|_| cfg!(debug_assertions)) {
+        Some(path) => Some(path),
+        None => app
+            .dialog()
+            .file()
+            .set_title("Archivo para los alumnos")
+            .blocking_pick_file()
+            .map(|f| f.into_path().map_err(|e| e.to_string()))
+            .transpose()?,
+    };
+    let Some(chosen) = chosen else {
+        return Ok(None);
+    };
+    let (_, missing) = running
+        .hub
+        .offer_file(&hosts, &chosen)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Some(
+        hosts
+            .into_iter()
+            .map(|host| Outcome {
+                error: missing
+                    .contains(&host)
+                    .then(|| "no está conectado".to_owned()),
+                host,
+            })
+            .collect(),
+    ))
+}
+
 #[tauri::command]
 fn open_recordings(shared: tauri::State<'_, Shared>) -> Result<(), String> {
     let folder = &running(&shared)?.recordings;
@@ -240,6 +312,7 @@ fn has_live_sessions(shared: &Shared) -> bool {
 
 fn main() {
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // `quinn` necesita estar dentro del entorno asíncrono al crear el puerto.
             let started = tauri::async_runtime::block_on(start());
@@ -260,6 +333,7 @@ fn main() {
             start_sessions,
             extend_sessions,
             stop_sessions,
+            send_file,
             open_recordings
         ])
         .run(tauri::generate_context!());
