@@ -56,9 +56,9 @@ async fn run(hub: &Hub, words: &[&str]) -> Result<String, CommandError> {
                             "desconectado"
                         },
                         match (&h.participant, h.pending_form) {
-                            (_, true) => "esperando formulario",
-                            (Some(p), false) => p,
-                            (None, false) => "sin registro",
+                            (_, true) => "esperando formulario".to_owned(),
+                            (Some(p), false) => format!("{} {}", p.code, p.full_name),
+                            (None, false) => "sin registro".to_owned(),
                         },
                         h.remaining_ms
                             .map_or_else(String::new, |ms| format!("quedan {}", clock_text(ms)))

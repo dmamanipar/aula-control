@@ -71,6 +71,7 @@ Estado de los criterios que faltaban:
 Pendiente: consola gráfica del docente, pruebas de aceptación en `pruebas/`, revisión de seguridad, CI de `apps/alumno`.
 
 ## Desviaciones por confirmar
+- La consola gráfica (`apps/consola`) lleva el servidor dentro; ADR-0002 pide un servicio aparte con API HTTPS. Con sesiones en curso, cerrar la ventana solo la minimiza.
 - La captura usa GDI, no DXGI como indica ADR-0001; basta para capturas periódicas.
 - El agente corre dentro de la ventana del alumno hasta que exista el servicio (F-002): hoy el alumno puede terminarlo.
 

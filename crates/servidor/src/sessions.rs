@@ -274,6 +274,15 @@ impl Server {
         Ok(row.map(|(code, full_name)| Participant { code, full_name }))
     }
 
+    /// Capturas guardadas de una sesión.
+    pub async fn capture_count(&self, session_id: &str) -> Result<i64> {
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM captures WHERE session_id = ?")
+            .bind(session_id)
+            .fetch_one(&self.db)
+            .await?;
+        Ok(count)
+    }
+
     pub async fn live_sessions(&self) -> Result<Vec<Session>> {
         Ok(
             sqlx::query_as("SELECT * FROM sessions WHERE ended_at IS NULL")

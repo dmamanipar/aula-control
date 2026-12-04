@@ -14,6 +14,7 @@
   let code = $state("");
   let fullName = $state("");
   let formWasOpen = false;
+  let finished = $state(false);
 
   const recording = $derived(status?.remainingMs != null);
 
@@ -33,6 +34,8 @@
       fullName = "";
     }
     formWasOpen = next.form !== null;
+    if (next.remainingMs != null || next.form) finished = false;
+    else if (status?.remainingMs != null) finished = true;
     status = next;
   }
 
@@ -40,6 +43,10 @@
     event.preventDefault();
     await invoke("submit", { code, fullName });
     await refresh();
+  }
+
+  function startDrag(event: MouseEvent) {
+    if (event.button === 0) invoke("drag");
   }
 
   function focus(node: HTMLInputElement) {
@@ -82,7 +89,13 @@
     </form>
   </main>
 {:else if status.remainingMs != null}
-  <header class:ending={status.remainingMs < 5 * 60_000}>
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <header
+    class:ending={status.remainingMs < 5 * 60_000}
+    onmousedown={startDrag}
+    title="Arrastre para mover"
+  >
+    <span class="grip" aria-hidden="true">⠿</span>
     <strong>● GRABANDO</strong>
     <span class="time">{clock(status.remainingMs)}</span>
     <span class="who">
@@ -90,6 +103,12 @@
       {status.connected ? "" : " (sin conexión)"}
     </span>
   </header>
+{:else if finished}
+  <main>
+    <h1>La sesión ha terminado</h1>
+    <p>Ya no se está grabando su pantalla.</p>
+    <p>Esta ventana se cerrará sola.</p>
+  </main>
 {:else}
   <main>
     <h1>Aula Control</h1>
@@ -174,6 +193,11 @@
     padding: 0 1rem;
     white-space: nowrap;
     overflow: hidden;
+    cursor: move;
+  }
+  .grip {
+    opacity: 0.6;
+    font-size: 1.2rem;
   }
   header strong {
     color: #ff6b5e;

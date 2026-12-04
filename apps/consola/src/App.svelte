@@ -1,0 +1,353 @@
+<script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
+  import { onMount } from "svelte";
+
+  type Host = {
+    host: string;
+    connected: boolean;
+    pendingForm: boolean;
+    code: string | null;
+    fullName: string | null;
+    remainingMs: number | null;
+    captures: number | null;
+  };
+  type Outcome = { host: string; error: string | null };
+
+  let hosts = $state<Host[]>([]);
+  let port = $state(0);
+  let fatal = $state("");
+  let chosen = $state<string[]>([]);
+  let minutes = $state(60);
+  let interval = $state(10);
+  let extra = $state(10);
+  let notice = $state("");
+  let problems = $state<string[]>([]);
+  let busy = $state(false);
+  let confirmingStop = $state(false);
+  let confirmTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Sin selección, las órdenes van a todos.
+  const selected = $derived(hosts.filter((h) => chosen.includes(h.host)));
+  const targets = $derived(selected.length > 0 ? selected : hosts);
+  const scope = $derived(
+    selected.length > 0 ? `${selected.length} seleccionado(s)` : "todos",
+  );
+  const live = $derived(hosts.filter((h) => h.remainingMs != null).length);
+
+  function clock(ms: number): string {
+    const total = Math.ceil(ms / 1000);
+    const two = (n: number) => String(n).padStart(2, "0");
+    return `${two(Math.floor(total / 3600))}:${two(Math.floor(total / 60) % 60)}:${two(total % 60)}`;
+  }
+
+  function describe(h: Host): string {
+    if (h.pendingForm) return "Llenando formulario";
+    if (h.remainingMs != null) return "Grabando";
+    return h.code ? "Registrado" : "Sin registro";
+  }
+
+  async function refresh() {
+    try {
+      const view = await invoke<{ port: number; hosts: Host[] }>("overview");
+      port = view.port;
+      hosts = view.hosts;
+      fatal = "";
+    } catch (e) {
+      fatal = String(e);
+    }
+  }
+
+  async function order(command: string, args: object, done: string, list: Host[]) {
+    problems = [];
+    if (list.length === 0) {
+      notice = "No hay equipos a los que aplicar la orden.";
+      return;
+    }
+    busy = true;
+    try {
+      const results = await invoke<Outcome[]>(command, {
+        hosts: list.map((h) => h.host),
+        ...args,
+      });
+      const failed = results.filter((r) => r.error);
+      notice = `${done}: ${results.length - failed.length} de ${results.length} equipo(s).`;
+      problems = failed.map((r) => `${r.host}: ${r.error}`);
+    } catch (e) {
+      notice = String(e);
+    } finally {
+      busy = false;
+      await refresh();
+    }
+  }
+
+  const requestForm = () =>
+    order(
+      "request_form",
+      {},
+      "Formulario enviado",
+      targets.filter((h) => h.connected && h.remainingMs == null),
+    );
+
+  const start = () =>
+    order(
+      "start_sessions",
+      { minutes, intervalSeconds: interval },
+      "Sesión iniciada",
+      targets.filter((h) => h.connected && h.remainingMs == null),
+    );
+
+  const extend = () =>
+    order(
+      "extend_sessions",
+      { minutes: extra },
+      `Ampliado ${extra} min`,
+      targets.filter((h) => h.remainingMs != null),
+    );
+
+  // Finalizar pide un segundo clic.
+  function stop() {
+    clearTimeout(confirmTimer);
+    if (!confirmingStop) {
+      confirmingStop = true;
+      confirmTimer = setTimeout(() => (confirmingStop = false), 4000);
+      return;
+    }
+    confirmingStop = false;
+    order(
+      "stop_sessions",
+      {},
+      "Sesión finalizada",
+      targets.filter((h) => h.remainingMs != null),
+    );
+  }
+
+  async function openRecordings() {
+    try {
+      await invoke("open_recordings");
+    } catch (e) {
+      notice = String(e);
+    }
+  }
+
+  function toggleAll(event: Event) {
+    const checked = (event.currentTarget as HTMLInputElement).checked;
+    chosen = checked ? hosts.map((h) => h.host) : [];
+  }
+
+  onMount(() => {
+    const timer = setInterval(refresh, 1000);
+    refresh();
+    return () => clearInterval(timer);
+  });
+</script>
+
+<header>
+  <h1>Aula Control · Docente</h1>
+  <span>
+    {hosts.filter((h) => h.connected).length} conectado(s) · {live} grabando
+    {port ? ` · puerto UDP ${port}` : ""}
+  </span>
+  <button class="plain" onclick={openRecordings}>Abrir grabaciones</button>
+</header>
+
+{#if fatal}
+  <p class="banner error" role="alert">No se pudo iniciar el servidor: {fatal}</p>
+{:else}
+  <section class="actions">
+    <div class="card">
+      <h2>1. Identificación</h2>
+      <button disabled={busy} onclick={requestForm}>Pedir formulario a {scope}</button>
+    </div>
+    <div class="card">
+      <h2>2. Sesión</h2>
+      <label>Minutos <input type="number" min="1" max="1440" bind:value={minutes} /></label>
+      <label>Captura cada (s) <input type="number" min="1" max="3600" bind:value={interval} /></label>
+      <button disabled={busy} onclick={start}>Iniciar a {scope}</button>
+    </div>
+    <div class="card">
+      <h2>3. Durante la sesión</h2>
+      <label>Minutos <input type="number" min="1" max="1440" bind:value={extra} /></label>
+      <button disabled={busy || live === 0} onclick={extend}>Ampliar a {scope}</button>
+      <button class="danger" disabled={busy || live === 0} onclick={stop}>
+        {confirmingStop ? "Confirmar: finalizar" : `Finalizar a ${scope}`}
+      </button>
+    </div>
+  </section>
+
+  {#if notice}
+    <div class="banner" role="status">
+      <p>{notice}</p>
+      {#each problems as problem}<p class="error">{problem}</p>{/each}
+    </div>
+  {/if}
+
+  <table>
+    <thead>
+      <tr>
+        <th>
+          <input
+            type="checkbox"
+            aria-label="Seleccionar todos"
+            checked={hosts.length > 0 && selected.length === hosts.length}
+            onchange={toggleAll}
+          />
+        </th>
+        <th>Equipo</th>
+        <th>Código</th>
+        <th>Nombres y apellidos</th>
+        <th>Estado</th>
+        <th>Tiempo</th>
+        <th>Capturas</th>
+      </tr>
+    </thead>
+    <tbody>
+      {#each hosts as h (h.host)}
+        <tr class:offline={!h.connected}>
+          <td><input type="checkbox" aria-label={h.host} value={h.host} bind:group={chosen} /></td>
+          <td>
+            <span class="dot" class:on={h.connected}></span>
+            {h.host}{h.connected ? "" : " (sin conexión)"}
+          </td>
+          <td>{h.code ?? "—"}</td>
+          <td>{h.fullName ?? "—"}</td>
+          <td class:recording={h.remainingMs != null}>{describe(h)}</td>
+          <td class="number">{h.remainingMs != null ? clock(h.remainingMs) : "—"}</td>
+          <td class="number">{h.captures ?? "—"}</td>
+        </tr>
+      {:else}
+        <tr><td colspan="7" class="empty">Esperando a que se conecten los equipos…</td></tr>
+      {/each}
+    </tbody>
+  </table>
+{/if}
+
+{#if live > 0}
+  <p class="foot">Hay sesiones en curso: al cerrar la ventana solo se minimiza.</p>
+{/if}
+
+<style>
+  :global(body) {
+    margin: 0;
+    padding: 0 1rem 1rem;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: #10202e;
+    color: #f2f5f8;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.8rem 0;
+  }
+  header span {
+    flex: 1;
+    opacity: 0.75;
+  }
+  h1 {
+    font-size: 1.2rem;
+    margin: 0;
+  }
+  h2 {
+    font-size: 0.95rem;
+    margin: 0;
+    width: 100%;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.8rem;
+  }
+  .card {
+    flex: 1 1 15rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    gap: 0.6rem;
+    padding: 0.8rem;
+    border-radius: 8px;
+    background: #1a3043;
+  }
+  label {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+  input[type="number"] {
+    width: 4.5rem;
+    font: inherit;
+    padding: 0.25rem;
+    border-radius: 6px;
+    border: 1px solid #7f95a8;
+  }
+  button {
+    font: inherit;
+    padding: 0.55rem 0.9rem;
+    border: 0;
+    border-radius: 6px;
+    background: #1f7ae0;
+    color: white;
+    cursor: pointer;
+  }
+  button.plain {
+    background: #2c465c;
+  }
+  button.danger {
+    background: #b3362a;
+  }
+  button:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .banner {
+    margin: 0.8rem 0 0;
+    padding: 0.5rem 0.8rem;
+    border-radius: 6px;
+    background: #1a3043;
+  }
+  .banner p {
+    margin: 0.15rem 0;
+  }
+  .error {
+    color: #ffb4a8;
+  }
+  table {
+    width: 100%;
+    margin-top: 0.8rem;
+    border-collapse: collapse;
+  }
+  th,
+  td {
+    padding: 0.45rem 0.6rem;
+    text-align: left;
+    border-bottom: 1px solid #2c465c;
+  }
+  tr.offline {
+    opacity: 0.55;
+  }
+  .dot {
+    display: inline-block;
+    width: 0.6rem;
+    height: 0.6rem;
+    border-radius: 50%;
+    background: #7f95a8;
+  }
+  .dot.on {
+    background: #46c46a;
+  }
+  .recording {
+    color: #ff6b5e;
+    font-weight: 600;
+  }
+  .number {
+    font-variant-numeric: tabular-nums;
+  }
+  .empty {
+    text-align: center;
+    opacity: 0.7;
+    padding: 2rem;
+  }
+  .foot {
+    opacity: 0.7;
+    font-size: 0.85rem;
+  }
+</style>

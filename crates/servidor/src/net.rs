@@ -19,6 +19,7 @@ use quinn::{Connection, Endpoint, Incoming, VarInt};
 use tokio::sync::{mpsc, Mutex};
 use tracing::{info, warn};
 
+use crate::registration::Participant;
 use crate::sessions::{CaptureInput, SessionParams};
 use crate::{now_ms, Server, ServerError, Session};
 
@@ -43,8 +44,10 @@ pub struct HostStatus {
     pub host: String,
     pub connected: bool,
     pub pending_form: bool,
-    pub participant: Option<String>,
+    pub participant: Option<Participant>,
     pub remaining_ms: Option<i64>,
+    /// Capturas guardadas en la sesión en curso.
+    pub captures: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -535,12 +538,17 @@ impl Hub {
         let mut out = Vec::with_capacity(names.len());
         for host in names {
             let participant = self.server.participant(host).await?;
+            let captures = match live.get(host) {
+                Some(session) => Some(self.server.capture_count(&session.id).await?),
+                None => None,
+            };
             out.push(HostStatus {
                 host: host.clone(),
                 connected: state.agents.contains_key(host),
                 pending_form: state.pending_forms.contains(host),
-                participant: participant.map(|p| format!("{} {}", p.code, p.full_name)),
+                participant,
                 remaining_ms: live.get(host).map(|s| s.remaining_ms(now_ms())),
+                captures,
             });
         }
         Ok(out)

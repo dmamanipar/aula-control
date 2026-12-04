@@ -1,6 +1,10 @@
 # Prueba rápida (versión en desarrollo)
 
-Todavía no hay instaladores ni consola gráfica: el docente escribe órdenes en una consola.
+Todavía no hay instaladores. Para generar de una vez las carpetas del docente y de cada alumno (equivale a los pasos 1 y 2):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File empaquetado\windows\preparar-prueba.ps1 -Equipos PC-01,PC-02
+```
 
 ## 1. Compilar
 
@@ -9,6 +13,7 @@ Requiere Rust 1.89 o posterior y Node 20.19 o posterior. Desde la carpeta del pr
 ```powershell
 cargo build --release
 cd apps\alumno; npm install; npx tauri build --no-bundle; cd ..\..
+cd apps\consola; npm install; npx tauri build --no-bundle; cd ..\..
 ```
 
 ## 2. Crear los certificados del aula (una sola vez)
@@ -28,11 +33,7 @@ Abra el puerto UDP 9500 (PowerShell como administrador):
 New-NetFirewallRule -DisplayName "Aula Control" -Direction Inbound -Protocol UDP -LocalPort 9500 -Action Allow
 ```
 
-Arranque el servidor:
-
-```powershell
-.\target\release\aula-servidor.exe $HOME\aula\datos $HOME\aula\pki\servidor
-```
+Abra la consola `aula-consola.exe` de la carpeta `docente` generada. Usa `pki\servidor` y guarda en `datos`, ambas junto al ejecutable.
 
 ## 4. Equipo del alumno
 
@@ -44,15 +45,24 @@ Copie en una carpeta:
 
 Ejecute `aula-alumno.exe`. Necesita WebView2 y el redistribuible de Visual C++.
 
-## 5. Órdenes del docente
+## 5. Uso de la consola del docente
 
-| Orden | Efecto |
+Los botones actúan sobre **todos** los equipos, o solo sobre los marcados en la lista.
+
+| Botón | Efecto |
 |---|---|
-| `equipos` | lista los equipos y su estado |
-| `formulario PC-01` | abre en el alumno el formulario de código y nombre |
-| `iniciar PC-01 60 10` | sesión de 60 minutos, una captura cada 10 s |
-| `ampliar PC-01 15` | añade 15 minutos |
-| `finalizar PC-01` | termina antes de tiempo |
+| Pedir formulario | abre en los alumnos el formulario de código y nombre |
+| Iniciar | sesión con los minutos y el intervalo indicados; avisa de quien no se registró |
+| Ampliar | añade minutos a las sesiones en curso |
+| Finalizar | termina antes de tiempo (pide un segundo clic) |
+| Abrir grabaciones | abre la carpeta de evidencias |
+
+Con sesiones en curso, cerrar la ventana solo la minimiza. En el alumno, la franja de grabación se puede
+arrastrar a otro sitio de la pantalla. Al terminar la sesión la ventana del alumno se oculta sola a los
+5 segundos; el programa sigue conectado y reaparece cuando se le pide algo.
+
+Sin interfaz gráfica sigue disponible `aula-servidor <datos> <pki\servidor>`, con órdenes escritas.
+No abra la consola y `aula-servidor` a la vez.
 
 Las capturas quedan en `datos\grabaciones\AAAA-MM-DD\HHMMSS_codigo_nombre\`. Para comprobar que nadie las alteró:
 

@@ -1,7 +1,8 @@
 //! Ventana del alumno. Dueño: `consola-ui`.
 //!
 //! La ventana cambia según lo que ordene el servidor: espera, formulario a pantalla
-//! completa o barra de grabación. Esto se decide aquí y no en la parte web.
+//! completa o barra de grabación. Al terminar una sesión se oculta sola; el agente sigue
+//! conectado y la vuelve a mostrar cuando el docente pida algo. Esto se decide aquí y no en la parte web.
 //!
 //! Límite: un alumno puede terminar el proceso desde el administrador de tareas.
 //! Impedirlo corresponde al servicio del sistema (F-002).
@@ -81,10 +82,82 @@ fn submit(shared: tauri::State<'_, Shared>, code: String, full_name: String) {
         .try_send(Command::Submit { code, full_name });
 }
 
+/// Permite arrastrar la franja de grabación para que no tape lo que el alumno usa.
+#[tauri::command]
+fn drag(window: WebviewWindow) {
+    let _ = window.start_dragging();
+}
+
+/// Rectángulo en píxeles físicos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rect {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+}
+
+/// Posición más cercana en la que `bar` queda entera dentro de un monitor.
+/// El indicador de grabación se puede mover, pero no sacar de la pantalla.
+fn keep_visible(bar: Rect, monitors: &[Rect]) -> (i32, i32) {
+    monitors
+        .iter()
+        .map(|m| {
+            let x = bar.x.min(m.x + m.width - bar.width).max(m.x);
+            let y = bar.y.min(m.y + m.height - bar.height).max(m.y);
+            let distance = i64::from(x - bar.x).pow(2) + i64::from(y - bar.y).pow(2);
+            (distance, (x, y))
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map_or((bar.x, bar.y), |(_, position)| position)
+}
+
+fn signed(value: u32) -> i32 {
+    i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+fn bar_rect(window: &WebviewWindow) -> tauri::Result<Rect> {
+    let position = window.outer_position()?;
+    let size = window.outer_size()?;
+    Ok(Rect {
+        x: position.x,
+        y: position.y,
+        width: signed(size.width),
+        height: signed(size.height),
+    })
+}
+
+/// Devuelve la franja a la pantalla. Solo actúa cuando ya está quieta, para no
+/// pelear con el arrastre.
+fn recover_bar(window: &WebviewWindow, previous: &mut Option<Rect>) -> tauri::Result<()> {
+    let bar = bar_rect(window)?;
+    if previous.replace(bar) != Some(bar) {
+        return Ok(());
+    }
+    let monitors: Vec<Rect> = window
+        .available_monitors()?
+        .iter()
+        .map(|m| Rect {
+            x: m.position().x,
+            y: m.position().y,
+            width: signed(m.size().width),
+            height: signed(m.size().height),
+        })
+        .collect();
+    let (x, y) = keep_visible(bar, &monitors);
+    if (x, y) != (bar.x, bar.y) {
+        window.set_position(PhysicalPosition::new(x, y))?;
+    }
+    Ok(())
+}
+
 /// Solo en compilaciones de depuración: ventana normal que se puede cerrar.
 fn test_mode() -> bool {
     cfg!(debug_assertions) && std::env::var_os("AULA_PRUEBA").is_some()
 }
+
+/// Tiempo que se muestra el aviso de fin antes de ocultar la ventana.
+const FAREWELL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -103,10 +176,11 @@ fn mode_of(status: &Status) -> Mode {
     }
 }
 
-fn apply(window: &WebviewWindow, mode: Mode) -> tauri::Result<()> {
+fn apply(window: &WebviewWindow, mode: Mode, chosen: Option<(i32, i32)>) -> tauri::Result<()> {
     let locked = !test_mode();
     window.set_fullscreen(false)?;
     window.set_decorations(mode != Mode::Recording)?;
+    window.set_resizable(mode != Mode::Recording)?;
     window.set_closable(mode == Mode::Idle || !locked)?;
     window.set_minimizable(mode == Mode::Idle || !locked)?;
     window.set_always_on_top(mode != Mode::Idle && locked)?;
@@ -125,7 +199,10 @@ fn apply(window: &WebviewWindow, mode: Mode) -> tauri::Result<()> {
         Mode::Recording => {
             window.unminimize()?;
             window.set_size(LogicalSize::new(620.0, 56.0))?;
-            if let Some(monitor) = window.current_monitor()? {
+            if let Some((x, y)) = chosen {
+                // Donde la dejó el alumno la última vez.
+                window.set_position(PhysicalPosition::new(x, y))?;
+            } else if let Some(monitor) = window.current_monitor()? {
                 let width = window.outer_size()?.width;
                 let x = monitor.position().x
                     + i32::try_from(monitor.size().width.saturating_sub(width) / 2).unwrap_or(0);
@@ -155,15 +232,36 @@ fn insist(window: &WebviewWindow, mode: Mode) -> tauri::Result<()> {
 async fn supervise(window: WebviewWindow, status: watch::Receiver<Status>) {
     let mut current = Mode::Idle;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut chosen = None;
+    let mut previous = None;
+    let mut hide_at: Option<tokio::time::Instant> = None;
     loop {
         tick.tick().await;
         let wanted = mode_of(&status.borrow());
         let result = if wanted == current {
-            insist(&window, current)
+            let recovered = if current == Mode::Recording {
+                recover_bar(&window, &mut previous).map(|()| {
+                    chosen = previous.map(|bar| (bar.x, bar.y));
+                })
+            } else {
+                Ok(())
+            };
+            recovered.and_then(|()| insist(&window, current))
         } else {
+            let finished = current == Mode::Recording && wanted == Mode::Idle;
+            hide_at = finished.then(|| tokio::time::Instant::now() + FAREWELL);
             current = wanted;
-            apply(&window, wanted)
+            previous = None;
+            apply(&window, wanted, chosen)
         };
+        // Solo sin grabación ni formulario: el indicador nunca se oculta mientras se graba.
+        let result = result.and_then(|()| {
+            if hide_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                hide_at = None;
+                window.hide()?;
+            }
+            Ok(())
+        });
         if let Err(e) = result {
             eprintln!("ventana: {e}");
         }
@@ -215,7 +313,19 @@ fn main() {
     let (commands, command_rx) = mpsc::channel(1);
     let (status_tx, status) = watch::channel(Status::default());
 
-    let result = tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // Con la ventana oculta, volver a abrir el programa la muestra en lugar de crear
+    // una segunda copia. En modo de prueba se permiten varias.
+    if !test_mode() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _dir| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }));
+    }
+    let result = builder
         .setup(move |app| {
             let error = start_agent(command_rx, status_tx).err();
             app.manage(Shared {
@@ -240,9 +350,33 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_status, submit])
+        .invoke_handler(tauri::generate_handler![get_status, submit, drag])
         .run(tauri::generate_context!());
     if let Err(e) = result {
         eprintln!("no se pudo abrir la ventana: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{keep_visible, Rect};
+
+    const fn rect(x: i32, y: i32, width: i32, height: i32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn the_bar_cannot_leave_the_screens() {
+        let screens = [rect(0, 0, 1920, 1080), rect(1920, 0, 1920, 1080)];
+        let at = |x, y| keep_visible(rect(x, y, 620, 56), &screens);
+        assert_eq!(at(300, 500), (300, 500));
+        assert_eq!(at(2500, 900), (2500, 900));
+        assert_eq!(at(-500, -40), (0, 0));
+        assert_eq!(at(3700, 2000), (3220, 1024));
     }
 }

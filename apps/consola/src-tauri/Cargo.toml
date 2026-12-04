@@ -1,0 +1,22 @@
+[package]
+name = "aula-consola"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "LicenseRef-Propietaria"
+
+# Fuera del workspace principal: necesita las dependencias gráficas de Tauri.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+aula-protocolo = { path = "../../../crates/protocolo" }
+aula-seguridad = { path = "../../../crates/seguridad" }
+aula-servidor = { path = "../../../crates/servidor" }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
