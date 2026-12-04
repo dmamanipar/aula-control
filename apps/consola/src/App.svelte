@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
+  import { Remote, type RemoteEvent } from "./remote";
 
   type Host = {
     host: string;
@@ -81,7 +82,43 @@
     }
   }
 
+  // Control remoto de la pantalla ampliada.
+  let remote = $state.raw<Remote | null>(null);
+  let screen = $state<HTMLImageElement>();
+
+  function takeControl(host: string) {
+    notice = "";
+    (document.activeElement as HTMLElement | null)?.blur();
+    remote = new Remote(async (events: RemoteEvent[]) => {
+      try {
+        await invoke("control", { host, events });
+      } catch (e) {
+        notice = String(e);
+        releaseControl();
+      }
+    });
+  }
+
+  function releaseControl() {
+    const current = remote;
+    remote = null;
+    current?.stop();
+  }
+
+  function keyboard(event: KeyboardEvent, pressed: boolean) {
+    if (!remote) return;
+    event.preventDefault();
+    remote.key(event, pressed);
+  }
+
+  function mouse(event: MouseEvent, pressed: boolean) {
+    if (!remote || !screen) return;
+    event.preventDefault();
+    remote.button(screen, event, pressed);
+  }
+
   function toggleWatching() {
+    releaseControl();
     watching = !watching;
     tiles = {};
     enlarged = null;
@@ -90,6 +127,7 @@
   }
 
   function enlarge(host: string | null) {
+    releaseControl();
     enlarged = host;
     large = host ? (tiles[host] ?? null) : null;
     look();
@@ -271,13 +309,24 @@
   onMount(() => {
     const timer = setInterval(refresh, 1000);
     const viewer = setInterval(look, 1500);
+    // Con el control tomado, la imagen se pide más seguido.
+    const follower = setInterval(() => remote && look(), 300);
     refresh();
     return () => {
       clearInterval(timer);
       clearInterval(viewer);
+      clearInterval(follower);
+      releaseControl();
     };
   });
 </script>
+
+<svelte:window
+  onkeydown={(e) => keyboard(e, true)}
+  onkeyup={(e) => keyboard(e, false)}
+  onmouseup={(e) => mouse(e, false)}
+  onblur={() => remote?.releaseAll()}
+/>
 
 <header>
   <h1>Aula Control · Docente</h1>
@@ -392,10 +441,43 @@
     <div class="overlay" role="dialog" aria-label="Pantalla ampliada">
       <header>
         <h1>{enlarged}</h1>
-        <span></span>
-        <button onclick={() => enlarge(null)}>Cerrar</button>
+        <span>
+          {remote
+            ? "Su ratón y su teclado actúan en el equipo del alumno, que ve un aviso."
+            : ""}
+        </span>
+        <!-- Sin foco: así Intro o Espacio llegan al alumno y no pulsan el botón. -->
+        <button
+          class:danger={remote !== null}
+          tabindex="-1"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => (remote ? releaseControl() : takeControl(enlarged!))}
+        >
+          {remote ? "Soltar el control" : "Tomar el control"}
+        </button>
+        <button
+          class="plain"
+          tabindex="-1"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => enlarge(null)}
+        >
+          Cerrar
+        </button>
       </header>
-      {#if large}<img src={large} alt="Pantalla de {enlarged}" />{/if}
+      {#if large}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <img
+          bind:this={screen}
+          class:controlled={remote !== null}
+          src={large}
+          alt="Pantalla de {enlarged}"
+          draggable="false"
+          onmousemove={(e) => remote && screen && remote.move(screen, e)}
+          onmousedown={(e) => mouse(e, true)}
+          oncontextmenu={(e) => e.preventDefault()}
+          onwheel={(e) => remote?.scroll(e)}
+        />
+      {/if}
     </div>
   {/if}
 
@@ -634,6 +716,11 @@
     flex: 1;
     min-height: 0;
     object-fit: contain;
+  }
+  .overlay img.controlled {
+    cursor: crosshair;
+    outline: 3px solid #b3362a;
+    outline-offset: -3px;
   }
   .empty {
     text-align: center;

@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use aula_captura::Capturador;
@@ -15,6 +16,7 @@ use tokio::time::Instant;
 use tracing::warn;
 
 use crate::capture::{self, now_ms, Shot, Taken};
+use crate::control::{Held, Input};
 use crate::files::{self, Expected, FileItem, FileState, Update};
 use crate::link::{self, Event, Outbox};
 use crate::upload::{self, Collect, Upload, UploadState};
@@ -27,6 +29,10 @@ const HOUSEKEEPING: Duration = Duration::from_millis(250);
 const MAX_MESSAGES: usize = 20;
 /// Sin nuevas peticiones durante este tiempo, se da por cerrada la vista del docente.
 const WATCH_TIMEOUT: Duration = Duration::from_secs(6);
+/// Sin señales del docente durante este tiempo, se da por soltado el control.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
+/// El aviso se muestra este tiempo antes de obedecer al docente.
+const CONTROL_NOTICE: Duration = Duration::from_secs(1);
 const MAX_TEXT_CHARS: usize = 500;
 
 #[derive(Debug, Clone)]
@@ -39,6 +45,8 @@ pub struct Settings {
     /// Capturas sin acuse que se conservan en memoria durante un corte.
     pub max_pending: usize,
     pub max_pending_bytes: usize,
+    /// Teclado y ratón para el control remoto. `None`: no se admite.
+    pub input: Option<Arc<dyn Input>>,
 }
 
 impl Settings {
@@ -49,6 +57,7 @@ impl Settings {
             lock_grace: Duration::from_secs(120),
             max_pending: 120,
             max_pending_bytes: 96 * 1024 * 1024,
+            input: None,
         }
     }
 }
@@ -101,6 +110,8 @@ pub struct Status {
     pub uploads: Vec<Upload>,
     /// El docente está viendo la pantalla: **debe** indicarse, se grabe o no.
     pub watched: bool,
+    /// El docente maneja el teclado y el ratón: **debe** indicarse siempre.
+    pub controlled: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +168,12 @@ fn millis(ms: i64) -> Duration {
     Duration::from_millis(u64::try_from(ms).unwrap_or(0))
 }
 
+struct Control {
+    obeys_from: Instant,
+    until: Instant,
+    held: Held,
+}
+
 struct Agent {
     settings: Settings,
     status: watch::Sender<Status>,
@@ -172,6 +189,7 @@ struct Agent {
     progress: mpsc::Sender<(String, Update)>,
     last_message: u64,
     watched_until: Option<Instant>,
+    control_session: Option<Control>,
     /// Miniatura pedida y aún sin tomar.
     wanted_width: Option<u32>,
     /// Entrega a la que pertenece la lista de enviados.
@@ -335,9 +353,45 @@ impl Agent {
         self.flush_gaps();
     }
 
+    fn on_input(&mut self, message: v1::InputEvent) {
+        let Some(input) = &self.settings.input else {
+            return;
+        };
+        let now = Instant::now();
+        let Some(control) = self.control_session.as_mut() else {
+            // Primero se avisa al alumno; lo que llegue antes se descarta.
+            self.control_session = Some(Control {
+                obeys_from: now + CONTROL_NOTICE,
+                until: now + CONTROL_TIMEOUT,
+                held: Held::default(),
+            });
+            self.status.send_modify(|st| st.controlled = true);
+            return;
+        };
+        control.until = now + CONTROL_TIMEOUT;
+        if now < control.obeys_from {
+            return;
+        }
+        if let Some(event) = message.event.and_then(|e| control.held.accept(e)) {
+            input.inject(&event);
+        }
+    }
+
+    fn stop_control(&mut self) {
+        if let Some(mut control) = self.control_session.take() {
+            if let Some(input) = &self.settings.input {
+                for event in control.held.release() {
+                    input.inject(&event);
+                }
+            }
+            self.status.send_modify(|st| st.controlled = false);
+        }
+    }
+
     fn on_message(&mut self, body: Body) {
         match body {
             Body::ServerWelcome(welcome) => {
+                self.stop_control();
                 // El servidor vuelve a enviar las ofertas vigentes tras la bienvenida.
                 self.status.send_modify(|st| {
                     st.files
@@ -429,6 +483,7 @@ impl Agent {
                 });
             }
             Body::ThumbnailRequest(request) => self.on_view(request.max_width),
+            Body::InputEvent(event) => self.on_input(event),
             Body::FileCollectRequest(request) => self.on_collect(request),
             // El servidor acepta un archivo que anunciamos.
             Body::FileRequest(request) => self.start_upload(&request.file_id),
@@ -744,6 +799,7 @@ impl Agent {
             Event::Disconnected => {
                 self.outbox = None;
                 self.stop_watching();
+                self.stop_control();
                 // Cada reintento fallido vuelve a avisar: cuenta desde el primero.
                 self.lost_at.get_or_insert_with(Instant::now);
                 self.status.send_modify(|st| {
@@ -794,6 +850,7 @@ pub async fn run(
         progress,
         last_message: 0,
         watched_until: None,
+        control_session: None,
         wanted_width: None,
         uploads_of: String::new(),
         chosen: HashMap::new(),
@@ -845,6 +902,13 @@ pub async fn run(
                 if agent.watched_until.is_some_and(|at| Instant::now() >= at) {
                     agent.stop_watching();
                 }
+                if agent
+                    .control_session
+                    .as_ref()
+                    .is_some_and(|c| Instant::now() >= c.until)
+                {
+                    agent.stop_control();
+                }
                 let abandoned = agent
                     .lost_at
                     .is_some_and(|at| at.elapsed() >= agent.settings.lock_grace);
@@ -855,6 +919,7 @@ pub async fn run(
             }
         }
     }
+    agent.stop_control();
     link.abort();
     Ok(())
 }

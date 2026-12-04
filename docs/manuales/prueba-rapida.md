@@ -61,6 +61,7 @@ Los botones actúan sobre **todos** los equipos, o solo sobre los marcados en la
 | Pedir entrega / Cerrar entrega | los alumnos eligen y envían sus archivos |
 | Abrir entregas | abre la carpeta de lo recibido |
 | Ver pantallas | muestra en miniatura las pantallas; un clic amplía una |
+| Tomar el control | en una pantalla ampliada, maneja el ratón y el teclado de ese equipo |
 | Abrir grabaciones | abre la carpeta de evidencias |
 
 Con sesiones en curso, cerrar la ventana solo la minimiza. En el alumno, la franja de grabación se puede
@@ -83,6 +84,11 @@ servidor hay que pedir la entrega otra vez.
 
 **Ver pantallas.** Las imágenes se renuevan solas y no se guardan. Mientras el docente mira, cada alumno ve el
 aviso «El docente está viendo su pantalla», se grabe o no; desaparece pocos segundos después de dejar de mirar.
+
+**Control remoto.** Con una pantalla ampliada, pulse **Tomar el control**: el alumno ve «El docente está
+controlando su equipo» y, un segundo después, su equipo obedece. Para terminar, pulse **Soltar el control** o
+**Cerrar**. No funciona sobre programas abiertos como administrador, el aviso de UAC ni Ctrl+Alt+Supr, y la
+imagen se renueva unas pocas veces por segundo. Solo equipos Windows.
 
 Sin interfaz gráfica sigue disponible `aula-servidor <datos> <pki\servidor>`, con órdenes escritas.
 No abra la consola y `aula-servidor` a la vez.

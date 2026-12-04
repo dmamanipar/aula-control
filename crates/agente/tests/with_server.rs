@@ -4,12 +4,13 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aula_agente::{run, Command, FileState, Settings, Status, UploadState};
+use aula_agente::{run, Command, FileState, Input, Settings, Status, UploadState};
 use aula_captura::{Capturador, ErrorCaptura, Frame, Geometria};
 use aula_protocolo::quic;
+use aula_protocolo::v1::{self, input_event::Event};
 use aula_seguridad::Ca;
 use aula_servidor::deliveries::DeliveryRequest;
 use aula_servidor::files::Delivery;
@@ -615,4 +616,48 @@ async fn the_screen_is_shown_only_while_watched_and_after_warning() {
     student.until("fin de la vista", |s| !s.watched).await;
     assert!(!dir.path().join("grabaciones").join("pc-01").exists());
     assert!(running.hub.view("pc-09", 320).await.is_err());
+}
+
+/// Anota lo que se habría hecho con el teclado y el ratón.
+#[derive(Debug, Default)]
+struct FakeInput(Mutex<Vec<Event>>);
+
+impl Input for FakeInput {
+    fn inject(&self, event: &Event) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_control_warns_first_and_releases_what_it_left_pressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::create(&dir.path().join("pki")).unwrap();
+    let running = start_server(&ca, dir.path(), "127.0.0.1:0".parse().unwrap()).await;
+    let address = running.endpoint.local_addr().unwrap();
+    let input = Arc::new(FakeInput::default());
+    let mut settings = Settings::new(address);
+    settings.input = Some(input.clone());
+    let mut student = start_with(&ca, "pc-01", settings, 0..0);
+    student.until("conexión", |s| s.connected).await;
+
+    let shift = |pressed| {
+        Event::Key(v1::Key {
+            usb_hid_usage: 0xE1,
+            text: String::new(),
+            pressed,
+            ctrl_alt_del: false,
+        })
+    };
+    // Lo que llega antes de que el aviso lleve un momento a la vista no se obedece.
+    running.hub.input("pc-01", vec![shift(true)]).await.unwrap();
+    student.until("aviso", |s| s.controlled).await;
+    running.hub.input("pc-01", vec![shift(true)]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    assert!(input.0.lock().unwrap().is_empty());
+
+    running.hub.input("pc-01", vec![shift(true)]).await.unwrap();
+    // Sin más señales: se suelta el control y la tecla que quedó pulsada.
+    student.until("fin del control", |s| !s.controlled).await;
+    assert_eq!(*input.0.lock().unwrap(), vec![shift(true), shift(false)]);
+    assert!(running.hub.input("pc-09", Vec::new()).await.is_err());
 }

@@ -1,7 +1,7 @@
 //! Ventana del alumno. Dueño: `consola-ui`.
 //!
 //! La ventana cambia según lo que ordene el servidor: espera, formulario o bloqueo a
-//! pantalla completa, o franja de aviso (grabación o docente mirando) que se despliega para
+//! pantalla completa, o franja de aviso (grabación, docente mirando o controlando) que se despliega para
 //! mostrar archivos y mensajes. Al terminar una sesión se oculta sola; el agente sigue
 //! conectado y la vuelve a mostrar cuando el docente pida algo. Esto se decide aquí y no en la parte web.
 //!
@@ -72,6 +72,7 @@ struct View {
     collect: Option<CollectView>,
     uploads: Vec<UploadView>,
     watched: bool,
+    controlled: bool,
 }
 
 #[derive(Serialize)]
@@ -145,6 +146,7 @@ fn get_status(shared: tauri::State<'_, Shared>) -> View {
         .collect();
     View {
         watched: status.watched,
+        controlled: status.controlled,
         uploads,
         collect: status.collect.map(|c| CollectView {
             instructions: c.instructions,
@@ -336,7 +338,7 @@ enum Mode {
     Form,
     Locked,
     Recording,
-    /// Sin grabar, pero el docente está mirando.
+    /// Sin grabar, pero el docente está mirando o controlando.
     Watched,
 }
 
@@ -354,7 +356,7 @@ fn mode_of(status: &Status) -> Mode {
         Mode::Form
     } else if status.recording.is_some() {
         Mode::Recording
-    } else if status.watched {
+    } else if status.watched || status.controlled {
         Mode::Watched
     } else {
         Mode::Idle
@@ -590,6 +592,7 @@ fn start_agent(
     tauri::async_runtime::spawn(async move {
         let mut settings = Settings::new(address);
         settings.downloads = Some(downloads);
+        settings.input = aula_agente::system_input();
         if let Err(e) = aula_agente::run(tls, settings, capturer, commands, status).await {
             eprintln!("agente detenido: {e}");
         }

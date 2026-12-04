@@ -8,7 +8,7 @@ Estados: `borrador` → `aprobada` → `en curso` → `en revisión` → `integr
 | F-001 | Registro, sesión cronometrada y grabación de evidencias | no | 1 | en curso |
 | F-002 | Servicio de Windows y agente por sesión de usuario | sí | 1 | borrador |
 | F-003 | Mosaico de miniaturas por aula | sí | 1 | en revisión |
-| F-004 | Vista y control remoto (multimonitor) | sí | 1 | borrador |
+| F-004 | Vista y control remoto (multimonitor) | sí | 1 | en revisión |
 | F-005 | Distribuir archivos con descarga a elección del alumno | sí | 1 | en revisión |
 | F-006 | Bloquear pantalla y enviar mensajes | sí | 1 | en revisión |
 | F-007 | Alta de equipos con certificados y MSI desplegable | sí | 1 | borrador |

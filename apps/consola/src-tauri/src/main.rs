@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use aula_protocolo::quic;
+use aula_protocolo::v1::{self, input_event::Event, pointer_button::Button};
 use aula_seguridad::Identity;
 use aula_servidor::deliveries::DeliveryRequest;
 use aula_servidor::files::Delivery;
@@ -21,7 +22,7 @@ use aula_servidor::net::{CommandError, Hub};
 use aula_servidor::sessions::SessionParams;
 use aula_servidor::Server;
 use base64::Engine as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
@@ -276,6 +277,83 @@ async fn view(
     Ok(out)
 }
 
+/// Ratón o teclado del docente, tal como lo envía la ventana.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum RemoteEvent {
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Button {
+        button: String,
+        pressed: bool,
+        x: f32,
+        y: f32,
+    },
+    Wheel {
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        usage: u32,
+        text: String,
+        pressed: bool,
+    },
+}
+
+impl RemoteEvent {
+    fn into_message(self) -> Event {
+        match self {
+            Self::Move { x, y } => Event::Move(v1::PointerMove { x, y }),
+            Self::Button {
+                button,
+                pressed,
+                x,
+                y,
+            } => {
+                let button = match button.as_str() {
+                    "left" => Button::Left,
+                    "middle" => Button::Middle,
+                    "right" => Button::Right,
+                    _ => Button::Unspecified,
+                };
+                Event::Button(v1::PointerButton {
+                    button: button.into(),
+                    pressed,
+                    x,
+                    y,
+                })
+            }
+            Self::Wheel { dx, dy } => Event::Wheel(v1::Wheel { dx, dy }),
+            Self::Key {
+                usage,
+                text,
+                pressed,
+            } => Event::Key(v1::Key {
+                usb_hid_usage: usage,
+                text,
+                pressed,
+                ctrl_alt_del: false,
+            }),
+        }
+    }
+}
+
+#[tauri::command]
+async fn control(
+    shared: tauri::State<'_, Shared>,
+    host: String,
+    events: Vec<RemoteEvent>,
+) -> Result<(), String> {
+    let app = running(&shared)?;
+    let events = events.into_iter().map(RemoteEvent::into_message).collect();
+    app.hub
+        .input(&host, events)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn request_delivery(
     shared: tauri::State<'_, Shared>,
@@ -463,6 +541,7 @@ fn main() {
             send_file,
             set_lock,
             view,
+            control,
             request_delivery,
             close_delivery,
             open_deliveries,

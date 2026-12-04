@@ -36,6 +36,8 @@ const FILE_BLOCK: usize = 256 * 1024;
 const VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longitud máxima de un mensaje o del texto de bloqueo.
 pub const MAX_TEXT_CHARS: usize = 500;
+/// Eventos de entrada que se admiten en una sola orden.
+pub const MAX_INPUT_BATCH: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
@@ -123,6 +125,8 @@ struct State {
     collects: HashMap<String, Collect>,
     /// Equipos que el docente está mirando.
     views: HashMap<String, View>,
+    /// Último envío de control remoto a cada equipo.
+    controls: HashMap<String, Instant>,
 }
 
 impl State {
@@ -926,6 +930,39 @@ impl Hub {
             Body::ThumbnailRequest(v1::ThumbnailRequest { max_width }),
         );
         Ok(latest)
+    }
+
+    /// Control remoto: reenvía teclado y ratón. Una lista vacía solo mantiene el
+    /// control; al dejar de llamar, el equipo lo da por soltado.
+    pub async fn input(
+        &self,
+        host: &str,
+        events: Vec<v1::input_event::Event>,
+    ) -> Result<(), CommandError> {
+        let mut state = self.state.lock().await;
+        if !state.agents.contains_key(host) {
+            return Err(CommandError::NotConnected(host.to_owned()));
+        }
+        let now = Instant::now();
+        let last = state.controls.insert(host.to_owned(), now);
+        if last.is_none_or(|at| at.elapsed() >= VIEW_TIMEOUT) {
+            info!(%host, "el docente toma el control");
+        }
+        let Some(agent) = state.agents.get(host) else {
+            return Ok(());
+        };
+        if events.is_empty() {
+            agent.send(0, Body::InputEvent(v1::InputEvent { event: None }));
+        }
+        for event in events.into_iter().take(MAX_INPUT_BATCH) {
+            // Con la cola cargada se pierden movimientos, no la conexión.
+            let moving = matches!(event, v1::input_event::Event::Move(_));
+            if moving && agent.outbox.capacity() < OUTBOX / 2 {
+                continue;
+            }
+            agent.send(0, Body::InputEvent(v1::InputEvent { event: Some(event) }));
+        }
+        Ok(())
     }
 
     pub async fn files(&self) -> Vec<FileStatus> {
