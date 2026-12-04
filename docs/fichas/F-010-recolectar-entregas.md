@@ -40,3 +40,7 @@ Implementado por la sesión principal: `crates/{protocolo,servidor,agente}`, `ap
 ## Pendiente
 - Firmar el registro de entregas como se hace con las capturas.
 - Guardar la entrega abierta en la base de datos.
+
+## Revisión
+Sin tipos indicados se rechazan programas y accesos directos; lo recibido se marca como venido de la red
+(`docs/revisiones/F-003-a-F-010.md`, I4).

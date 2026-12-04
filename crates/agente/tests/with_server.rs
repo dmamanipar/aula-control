@@ -599,6 +599,11 @@ async fn the_screen_is_shown_only_while_watched_and_after_warning() {
 
     assert_eq!(running.hub.view("pc-01", 320).await.unwrap(), None);
     student.until("aviso", |s| s.watched).await;
+    // Pedir otra enseguida no adelanta la imagen: el aviso aún no se ha visto.
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(running.hub.view("pc-01", 320).await.unwrap(), None);
+    }
     let mut image = None;
     for _ in 0..50 {
         image = running.hub.view("pc-01", 320).await.unwrap();

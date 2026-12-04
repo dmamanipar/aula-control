@@ -20,6 +20,44 @@ pub const MAX_FILES: usize = 50;
 /// Tope del tamaño total que el docente puede permitir por equipo.
 pub const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Programas, guiones y accesos directos: abrirlos ejecuta algo. Solo se admiten si
+/// el docente escribe su extensión entre los tipos permitidos.
+const RUNNABLE: [&str; 33] = [
+    "appref-ms",
+    "application",
+    "bat",
+    "cmd",
+    "com",
+    "cpl",
+    "dll",
+    "exe",
+    "hta",
+    "img",
+    "inf",
+    "iso",
+    "jar",
+    "js",
+    "jse",
+    "library-ms",
+    "lnk",
+    "msc",
+    "msi",
+    "msp",
+    "pif",
+    "ps1",
+    "reg",
+    "scf",
+    "scr",
+    "settingcontent-ms",
+    "url",
+    "vbe",
+    "vbs",
+    "vhd",
+    "wsf",
+    "wsh",
+    "chm",
+];
+
 /// Lo que el docente pide.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryRequest {
@@ -74,6 +112,9 @@ impl Collect {
         let allowed = &self.request.extensions;
         if !allowed.is_empty() && !allowed.contains(&extension) {
             return Err("ese tipo de archivo no está permitido");
+        }
+        if allowed.is_empty() && RUNNABLE.contains(&extension.as_str()) {
+            return Err("los programas y accesos directos solo se admiten si el docente los pide");
         }
         if self.files.len() >= MAX_FILES {
             return Err("ya se entregaron demasiados archivos");
@@ -160,6 +201,7 @@ pub(crate) async fn receive(
         file.sync_all().await.map_err(text)?;
         drop(file);
         let published = names::publish(&part, folder, &incoming.name).map_err(text)?;
+        names::mark_from_network(&published);
         let saved = published
             .file_name()
             .unwrap_or_default()
@@ -190,5 +232,43 @@ pub(crate) async fn confirm(mut send: FramedSend, file_id: &str, sha256: &str) {
     let message = aula_protocolo::quic::envelope(0, crate::now_ms(), Body::FileDone(done));
     if send.send(&message).await.is_ok() {
         let _ = send.finish().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admit(extensions: &[&str], name: &str) -> bool {
+        let mut collect = Collect {
+            id: "1".into(),
+            request: DeliveryRequest {
+                instructions: "x".into(),
+                extensions: extensions.iter().map(|e| (*e).to_owned()).collect(),
+                max_total_bytes: 100,
+            },
+            folder: PathBuf::new(),
+            files: BTreeMap::new(),
+        };
+        collect
+            .admit(&v1::FileOffer {
+                file_id: "a".into(),
+                name: name.into(),
+                size: 1,
+                sha256: String::new(),
+            })
+            .is_ok()
+    }
+
+    #[test]
+    fn programs_only_when_the_teacher_asks_for_them() {
+        for name in ["tarea.exe", "nota.LNK", "x.pdf.scr", "a.js", "disco.iso"] {
+            assert!(!admit(&[], name), "{name}");
+        }
+        for name in ["tarea.pdf", "main.py", "LEEME"] {
+            assert!(admit(&[], name), "{name}");
+        }
+        assert!(admit(&["js"], "a.js"));
+        assert!(!admit(&["pdf"], "a.js"));
     }
 }

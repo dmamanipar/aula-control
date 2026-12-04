@@ -393,6 +393,23 @@ impl Server {
         self.session(id).await?.ok_or(ServerError::NoLiveSession)
     }
 
+    /// Anota en la auditoría de una sesión algo que hizo el docente con ese equipo.
+    /// Entra en `sesion.json`, que se firma; una sesión ya sellada no cambia.
+    pub async fn note(&self, id: &str, actor: &str, action: &str, now: i64) -> Result<()> {
+        let _guard = self.write.lock().await;
+        if self
+            .session(id)
+            .await?
+            .is_none_or(|s| s.sealed_at.is_some())
+        {
+            return Ok(());
+        }
+        let mut tx = self.db.begin().await?;
+        insert_audit(&mut tx, id, actor, action, 0, now).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Cierre anticipado por el docente.
     pub async fn stop(&self, id: &str, actor: &str, now: i64) -> Result<Session> {
         let _guard = self.write.lock().await;

@@ -25,6 +25,12 @@ cd apps\consola; npm install; npx tauri build --no-bundle; cd ..\..
 
 Repita `alta` con un nombre distinto por cada equipo. **`pki\ca.key` no debe salir del equipo del docente.**
 
+**Proteja las claves.** Quien lea `ca.key` o `pki\servidor` puede hacerse pasar por el docente y controlar los
+equipos. El guion de preparación deja la carpeta `docente` solo para el usuario que lo ejecuta y los
+administradores; si la copia a otro equipo o crea las claves a mano, restrinja los permisos usted. Los alumnos
+no deben usar la cuenta de Windows del docente. Guarde `ca.key` aparte (por ejemplo, en una memoria) cuando no
+esté dando de alta equipos.
+
 ## 3. Equipo del docente
 
 Abra el puerto UDP 9500 (PowerShell como administrador):
@@ -79,7 +85,8 @@ equipo pierde al docente (red caída o consola cerrada) durante 2 minutos, se de
 
 **Entregas.** Se indican las instrucciones, los tipos permitidos (vacío = todos) y el máximo por alumno. Cada
 archivo queda en `datos\entregas\AAAA-MM-DD\HHMMSS_…\equipo_codigo_nombre\` y volver a entregar no reemplaza
-lo anterior. Pida antes el formulario para que la carpeta lleve el nombre del alumno. Al reiniciar el
+lo anterior. Los programas y accesos directos (`.exe`, `.lnk`, `.js`…) se rechazan salvo que escriba su
+extensión en los tipos permitidos; lo recibido queda marcado como venido de la red. Pida antes el formulario para que la carpeta lleve el nombre del alumno. Al reiniciar el
 servidor hay que pedir la entrega otra vez.
 
 **Ver pantallas.** Las imágenes se renuevan solas y no se guardan. Mientras el docente mira, cada alumno ve el
@@ -92,6 +99,9 @@ imagen se renueva unas pocas veces por segundo. Solo equipos Windows.
 
 Sin interfaz gráfica sigue disponible `aula-servidor <datos> <pki\servidor>`, con órdenes escritas.
 No abra la consola y `aula-servidor` a la vez.
+
+**Qué consta en la evidencia.** Si durante una sesión el docente mira la pantalla, toma el control o la bloquea,
+queda anotado con su inicio y su fin en la auditoría de `sesion.json`, que va firmado.
 
 Las capturas quedan en `datos\grabaciones\AAAA-MM-DD\HHMMSS_codigo_nombre\`. Para comprobar que nadie las alteró:
 
@@ -114,3 +124,5 @@ $env:AULA_PRUEBA = "1"; .\apps\alumno\src-tauri\target\debug\aula-alumno.exe $HO
 - El formulario cubre un solo monitor.
 - No arranca solo con Windows.
 - No abra dos copias del programa en el mismo equipo: se desconectan entre sí.
+- La firma de la evidencia prueba qué recibió el servidor y cuándo, **no** que fuera la pantalla real: un alumno
+  con conocimientos puede usar la clave de su equipo en un programa modificado. Cerrar ese hueco requiere F-002.

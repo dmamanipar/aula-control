@@ -17,10 +17,12 @@ Desde una pantalla ampliada, el docente maneja el ratón y el teclado del equipo
 5. C5 — Los caracteres llegan como texto, sin depender de la distribución del teclado del alumno; los atajos
    llegan como teclas físicas.
 6. C6 — Solo Windows. En los demás sistemas el equipo ignora las órdenes.
+7. C7 — Durante una sesión, el inicio y el fin del control constan en la auditoría firmada (también los de la
+   vista y el bloqueo). Si no se puede anotar, no se envía nada.
 
 Pruebas: C2 y C3 en `crates/agente/tests/with_server.rs` (con teclado simulado) y `crates/agente/src/control.rs`;
 la tabla de teclas en `crates/agente/src/windows/input.rs`. C1 y C4 se comprobaron con las dos aplicaciones.
-Falta la revisión de seguridad y probar el teclado entre dos equipos.
+Falta una revisión de seguridad independiente y probar el teclado entre dos equipos.
 
 ## Contrato (`proto/`)
 Sin cambios de esquema: `InputEvent` por el canal de control. **Convenciones nuevas, pendientes de que
@@ -38,4 +40,4 @@ Implementado por la sesión principal: `crates/{agente,servidor}`, `apps/{consol
 - La imagen son fotos sucesivas (unas pocas por segundo), no video.
 - No llega a programas abiertos como administrador, ni al aviso de UAC, ni a Ctrl+Alt+Supr.
 - La tecla Windows y Alt+Tab los atiende también el equipo del docente.
-- Quién controló y cuándo queda solo en el registro del programa, no en la auditoría persistente.
+- El control consta en la auditoría solo si había una sesión en curso; no se anota qué se pulsó.

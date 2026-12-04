@@ -326,3 +326,56 @@ async fn shutting_down_the_endpoint_keeps_the_session() {
     class.endpoint.wait_idle().await;
     assert!(class.server.live_session("pc-01").await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn what_the_teacher_does_stays_in_the_evidence() {
+    let class = classroom().await;
+    let (mut agent, _) = Agent::connect(&class, "pc-01").await;
+    agent.register(&class, "pc-01").await;
+    // Bloqueado antes de empezar: consta desde el inicio de la sesión.
+    class.hub.set_lock("pc-01", Some("Atiendan")).await.unwrap();
+    let session = class
+        .hub
+        .start_session("pc-01", PARAMS, "docente")
+        .await
+        .unwrap();
+    class.hub.set_lock("pc-01", None).await.unwrap();
+    class.hub.view("pc-01", 320).await.unwrap();
+    class.hub.input("pc-01", Vec::new()).await.unwrap();
+    class.hub.input("pc-01", Vec::new()).await.unwrap();
+    class.hub.stop("pc-01", "docente").await.unwrap();
+
+    let audit = class.server.audit(&session.id).await.unwrap();
+    let count = |action: &str| audit.iter().filter(|e| e.action == action).count();
+    for action in ["lock", "view", "control"] {
+        assert_eq!(count(&format!("{action}_start")), 1, "{audit:?}");
+        assert_eq!(count(&format!("{action}_end")), 1, "{audit:?}");
+    }
+}
+
+#[tokio::test]
+async fn asking_for_a_file_again_does_not_multiply_the_transfers() {
+    let class = classroom().await;
+    let (mut agent, _) = Agent::connect(&class, "pc-01").await;
+    let source = class._dir.path().join("a.bin");
+    std::fs::write(&source, vec![1; 1000]).unwrap();
+    let (info, _) = class
+        .hub
+        .offer_file(&["pc-01".into()], &source)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        agent
+            .send(Body::FileRequest(v1::FileRequest {
+                file_id: info.id.clone(),
+                offset: 0,
+            }))
+            .await;
+    }
+    let first = timeout(WAIT, agent.connection.accept_uni()).await.unwrap();
+    let mut first = FramedRecv::new(first.unwrap(), Channel::File);
+    // El envío sigue en curso hasta que el equipo termina de leerlo.
+    let second = timeout(Duration::from_millis(500), agent.connection.accept_uni()).await;
+    assert!(second.is_err(), "hubo más de un envío");
+    while first.recv().await.unwrap().is_some() {}
+}

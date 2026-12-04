@@ -44,6 +44,11 @@ try {
 
 $docente = Join-Path $Salida "docente"
 New-Item -ItemType Directory -Force $docente | Out-Null
+# Dentro quedan las claves del aula, las evidencias y las entregas: solo entran quien
+# prepara el aula, el sistema y los administradores. (SID: no dependen del idioma.)
+$yo = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls $docente /inheritance:r /grant:r "*${yo}:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+Test-Exit "proteger la carpeta del docente"
 Copy-Item (Join-Path $raiz "apps\consola\src-tauri\target\release\aula-consola.exe") $docente -Force
 Copy-Item (Join-Path $raiz "target\release\aula.exe") $docente -Force
 

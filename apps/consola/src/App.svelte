@@ -389,7 +389,7 @@
       <input
         class="text"
         aria-label="Tipos permitidos"
-        placeholder="Tipos: pdf, docx (vacío = todos)"
+        placeholder="Tipos: pdf, docx (vacío = todos menos programas)"
         bind:value={extensions}
       />
       <label>Máx. MB por alumno <input type="number" min="1" max="2048" bind:value={maxMegabytes} /></label>

@@ -39,3 +39,6 @@ Impedirlo requiere el servicio del sistema (F-002) y código de plataforma.
 
 ## Pendiente
 Registrar bloqueos y mensajes en la auditoría persistente.
+
+## Revisión
+Durante una sesión, el inicio y el fin del bloqueo constan en la auditoría firmada (`docs/revisiones/F-003-a-F-010.md`, B1).

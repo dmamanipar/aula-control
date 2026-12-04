@@ -12,7 +12,9 @@ pub fn valid_id(id: &str) -> bool {
 /// Nombre que se puede crear tal cual en cualquier sistema, o `None`.
 pub fn safe_name(name: &str) -> Option<&str> {
     const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
-    let forbidden = |c: char| c.is_control() || "\\/:*?\"<>|".contains(c);
+    // Las marcas de dirección del texto disfrazan la extensión: «fdp.exe» se lee «exe.pdf».
+    let disguising = |c: char| matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let forbidden = |c: char| c.is_control() || disguising(c) || "\\/:*?\"<>|".contains(c);
     // Se rechaza también el punto inicial: así no choca con los `.part`.
     if name.is_empty()
         || name.len() > 200
@@ -28,6 +30,16 @@ pub fn safe_name(name: &str) -> Option<&str> {
         && (stem.starts_with("COM") || stem.starts_with("LPT"))
         && stem.ends_with(|c: char| c.is_ascii_digit());
     (!RESERVED.contains(&stem.as_str()) && !numbered).then_some(name)
+}
+
+/// Marca un archivo como venido de la red para que Windows avise antes de abrirlo.
+/// En otros sistemas, o en discos sin esa función, no hace nada.
+pub fn mark_from_network(path: &Path) {
+    if cfg!(windows) {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
 }
 
 /// Mueve `part` a un nombre libre dentro de `folder`: `informe.pdf`, `informe (2).pdf`...
@@ -63,8 +75,23 @@ mod tests {
     #[test]
     fn names_from_the_network_cannot_escape_the_folder() {
         for bad in [
-            "", ".", "..", "../x", "..\\x", "a/b", "C:x", "x:flujo", "nul", "CON.txt", "com1.log",
-            "fin.", "fin ", ".oculto", "a\nb",
+            "",
+            ".",
+            "..",
+            "../x",
+            "..\\x",
+            "a/b",
+            "C:x",
+            "x:flujo",
+            "nul",
+            "CON.txt",
+            "com1.log",
+            "fin.",
+            "fin ",
+            ".oculto",
+            "a\nb",
+            "informe\u{202E}fdp.exe",
+            "a\u{2067}b",
         ] {
             assert_eq!(safe_name(bad), None, "{bad:?}");
         }

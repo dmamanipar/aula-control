@@ -34,6 +34,11 @@ const OUTBOX: usize = 64;
 const FILE_BLOCK: usize = 256 * 1024;
 /// Antigüedad máxima de una petición o de una miniatura para darlas por vigentes.
 const VIEW_TIMEOUT: Duration = Duration::from_secs(10);
+/// Sin nuevas peticiones, el equipo retira el control y la vista pasado este tiempo.
+const CONTROL_HOLD: Duration = Duration::from_secs(4);
+const VIEW_HOLD: Duration = Duration::from_secs(6);
+/// Quién consta en la auditoría por las órdenes que no indican autor.
+const TEACHER: &str = "docente";
 /// Longitud máxima de un mensaje o del texto de bloqueo.
 pub const MAX_TEXT_CHARS: usize = 500;
 /// Eventos de entrada que se admiten en una sola orden.
@@ -111,6 +116,24 @@ impl Agent {
     }
 }
 
+/// Intervención del docente que debe constar en la evidencia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Intervention {
+    Control,
+    View,
+    Lock,
+}
+
+impl Intervention {
+    fn actions(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Control => ("control_start", "control_end"),
+            Self::View => ("view_start", "view_end"),
+            Self::Lock => ("lock_start", "lock_end"),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
     agents: HashMap<String, Agent>,
@@ -127,6 +150,10 @@ struct State {
     views: HashMap<String, View>,
     /// Último envío de control remoto a cada equipo.
     controls: HashMap<String, Instant>,
+    /// Intervenciones anotadas y aún abiertas, con la sesión en la que constan.
+    noted: HashMap<(String, Intervention), String>,
+    /// Envíos en curso (equipo, archivo) y la conexión que los pidió.
+    sending: HashMap<(String, String), u64>,
 }
 
 impl State {
@@ -142,6 +169,27 @@ impl State {
             active: text.is_some(),
             text: text.cloned().unwrap_or_default(),
         })
+    }
+
+    fn active(&self, host: &str, what: Intervention) -> bool {
+        let connected = self.agents.contains_key(host);
+        match what {
+            Intervention::Control => {
+                connected
+                    && self
+                        .controls
+                        .get(host)
+                        .is_some_and(|at| at.elapsed() < CONTROL_HOLD)
+            }
+            Intervention::View => {
+                connected
+                    && self
+                        .views
+                        .get(host)
+                        .is_some_and(|v| v.asked.elapsed() < VIEW_HOLD)
+            }
+            Intervention::Lock => self.locks.contains_key(host),
+        }
     }
 
     fn offer(&mut self, file_id: &str) -> Option<&mut Offer> {
@@ -218,7 +266,7 @@ impl Hub {
     }
 
     async fn clock_step(&self, resync: bool) -> Result<(), ServerError> {
-        let state = self.state.lock().await;
+        let mut state = self.state.lock().await;
         let tick = self.server.tick(now_ms()).await?;
         for session in &tick.expired {
             info!(host = %session.host, "sesión terminada por tiempo");
@@ -233,9 +281,54 @@ impl Hub {
         for (id, error) in &tick.errors {
             warn!(session = %id, "no se pudo sellar: {error}");
         }
+        self.record(&mut state).await?;
         if resync {
             for session in self.server.live_sessions().await? {
                 state.send(&session.host, session_time(&session, 0));
+            }
+        }
+        Ok(())
+    }
+
+    /// Pone al día la auditoría: abre o cierra cada intervención en la sesión viva.
+    async fn record(&self, state: &mut State) -> Result<(), ServerError> {
+        state.controls.retain(|_, at| at.elapsed() < VIEW_TIMEOUT);
+        state.views.retain(|_, v| v.asked.elapsed() < VIEW_TIMEOUT);
+        let mut pending: HashSet<(String, Intervention)> = state.noted.keys().cloned().collect();
+        let controls = state.controls.keys().map(|h| (h, Intervention::Control));
+        let views = state.views.keys().map(|h| (h, Intervention::View));
+        let locks = state.locks.keys().map(|h| (h, Intervention::Lock));
+        pending.extend(
+            controls
+                .chain(views)
+                .chain(locks)
+                .map(|(host, what)| (host.clone(), what)),
+        );
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let live: HashMap<String, String> = self
+            .server
+            .live_sessions()
+            .await?
+            .into_iter()
+            .map(|s| (s.host, s.id))
+            .collect();
+        for key in pending {
+            let (host, what) = &key;
+            let current = live.get(host).filter(|_| state.active(host, *what));
+            let previous = state.noted.get(&key);
+            if previous == current {
+                continue;
+            }
+            let (start, end) = what.actions();
+            if let Some(id) = previous {
+                self.server.note(id, TEACHER, end, now_ms()).await?;
+                state.noted.remove(&key);
+            }
+            if let Some(id) = current {
+                self.server.note(id, TEACHER, start, now_ms()).await?;
+                state.noted.insert(key.clone(), id.clone());
             }
         }
         Ok(())
@@ -323,6 +416,10 @@ impl Hub {
             .is_some_and(|a| a.generation == generation)
         {
             state.agents.remove(host);
+            // El equipo retira el control y la vista al perder la conexión.
+            state.controls.remove(host);
+            state.views.remove(host);
+            self.record(&mut state).await?;
         }
         result
     }
@@ -437,6 +534,11 @@ impl Hub {
         else {
             return;
         };
+        // Un solo envío a la vez de cada archivo por equipo.
+        let key = (host.to_owned(), request.file_id.clone());
+        if state.sending.get(&key) == Some(&generation) {
+            return;
+        }
         let offered = state.offer(&request.file_id).and_then(|offer| {
             if request.offset > offer.info.size {
                 return None;
@@ -454,6 +556,7 @@ impl Hub {
             state.send(host, Body::FileError(error));
             return;
         };
+        state.sending.insert(key.clone(), generation);
         drop(state);
         let hub = self.clone();
         let host = host.to_owned();
@@ -469,7 +572,15 @@ impl Hub {
                     Delivery::Failed
                 }
             };
-            hub.mark(&host, &info.id, delivery).await;
+            let mut state = hub.state.lock().await;
+            // Si el equipo reconectó y volvió a pedirlo, este resultado ya no cuenta.
+            if state.sending.get(&key) != Some(&generation) {
+                return;
+            }
+            state.sending.remove(&key);
+            if let Some(entry) = state.offer(&info.id).and_then(|o| o.hosts.get_mut(&host)) {
+                *entry = delivery;
+            }
         });
     }
 
@@ -725,7 +836,7 @@ impl Hub {
         params: SessionParams,
         actor: &str,
     ) -> Result<Session, CommandError> {
-        let state = self.state.lock().await;
+        let mut state = self.state.lock().await;
         if !state.agents.contains_key(host) {
             return Err(CommandError::NotConnected(host.to_owned()));
         }
@@ -737,6 +848,8 @@ impl Hub {
             .start_session(host, params, actor, now_ms())
             .await?;
         state.send(host, Body::SessionStart(session_start(&session, false)));
+        // Un bloqueo o un control que ya estaban en marcha constan desde el inicio.
+        self.record(&mut state).await?;
         Ok(session)
     }
 
@@ -766,13 +879,14 @@ impl Hub {
     }
 
     pub async fn stop(&self, host: &str, actor: &str) -> Result<Session, CommandError> {
-        let state = self.state.lock().await;
+        let mut state = self.state.lock().await;
         let live = self.live(host).await?;
         let session = self.server.stop(&live.id, actor, now_ms()).await?;
         state.send(
             host,
             session_end(&session, v1::session_end::Reason::StoppedByTeacher),
         );
+        self.record(&mut state).await?;
         Ok(session)
     }
 
@@ -794,6 +908,7 @@ impl Hub {
         }
         let message = state.lock_state(host);
         state.send(host, message);
+        self.record(&mut state).await?;
         Ok(())
     }
 
@@ -919,12 +1034,17 @@ impl Hub {
             info!(%host, "el docente vuelve a ver la pantalla");
             view.latest = None;
         }
+        let starting = view.asked == now || view.asked.elapsed() >= VIEW_HOLD;
         view.asked = now;
         let latest = view
             .latest
             .as_ref()
             .filter(|(at, _)| at.elapsed() < VIEW_TIMEOUT)
             .map(|(_, thumbnail)| thumbnail.clone());
+        // Consta antes de pedir la imagen.
+        if starting {
+            self.record(&mut state).await?;
+        }
         state.send(
             host,
             Body::ThumbnailRequest(v1::ThumbnailRequest { max_width }),
@@ -943,10 +1063,15 @@ impl Hub {
         if !state.agents.contains_key(host) {
             return Err(CommandError::NotConnected(host.to_owned()));
         }
-        let now = Instant::now();
-        let last = state.controls.insert(host.to_owned(), now);
-        if last.is_none_or(|at| at.elapsed() >= VIEW_TIMEOUT) {
+        let starting = !state.active(host, Intervention::Control);
+        state.controls.insert(host.to_owned(), Instant::now());
+        if starting {
             info!(%host, "el docente toma el control");
+            // Si no puede constar en la evidencia, no se envía nada.
+            if let Err(e) = self.record(&mut state).await {
+                state.controls.remove(host);
+                return Err(e.into());
+            }
         }
         let Some(agent) = state.agents.get(host) else {
             return Ok(());

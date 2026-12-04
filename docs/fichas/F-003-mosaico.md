@@ -11,7 +11,7 @@ El docente ve en miniatura las pantallas de todos los equipos o de los seleccion
 
 1. C1 — Con el mosaico abierto, cada miniatura se renueva sola cada 2 s aproximadamente.
 2. C2 — El alumno ve que el docente está viendo su pantalla, **también sin grabación**, y no puede ocultar el aviso.
-3. C3 — El aviso se pide mostrar antes de tomar la primera imagen: la primera petición no devuelve ninguna.
+3. C3 — El aviso está activado al menos 1 s antes de tomar la primera imagen, aunque se pidan varias seguidas.
 4. C4 — Al cerrar el mosaico, el aviso desaparece en unos segundos y no se toman más imágenes.
 5. C5 — Las miniaturas no se guardan en disco ni forman parte de la evidencia, y no retrasan las capturas de sesión.
 6. C6 — El servidor descarta imágenes que no pidió.
@@ -28,4 +28,4 @@ Implementado por la sesión principal: `crates/{video,servidor,agente}`, `apps/{
 ## Límites
 - Son imágenes sueltas, no video: no sirve para seguir movimiento.
 - La imagen abarca todos los monitores del equipo.
-- Quién miró y cuándo queda solo en el registro del programa, no en la auditoría persistente.
+- Quién miró y cuándo consta en la auditoría solo si había una sesión en curso.

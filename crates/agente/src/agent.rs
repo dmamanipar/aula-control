@@ -31,8 +31,8 @@ const MAX_MESSAGES: usize = 20;
 const WATCH_TIMEOUT: Duration = Duration::from_secs(6);
 /// Sin señales del docente durante este tiempo, se da por soltado el control.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
-/// El aviso se muestra este tiempo antes de obedecer al docente.
-const CONTROL_NOTICE: Duration = Duration::from_secs(1);
+/// El aviso se muestra este tiempo antes de obedecer o de enviar una imagen.
+const NOTICE: Duration = Duration::from_secs(1);
 const MAX_TEXT_CHARS: usize = 500;
 
 #[derive(Debug, Clone)]
@@ -189,6 +189,8 @@ struct Agent {
     progress: mpsc::Sender<(String, Update)>,
     last_message: u64,
     watched_until: Option<Instant>,
+    /// Antes de este momento no se toma ninguna imagen.
+    shows_from: Instant,
     control_session: Option<Control>,
     /// Miniatura pedida y aún sin tomar.
     wanted_width: Option<u32>,
@@ -361,7 +363,7 @@ impl Agent {
         let Some(control) = self.control_session.as_mut() else {
             // Primero se avisa al alumno; lo que llegue antes se descarta.
             self.control_session = Some(Control {
-                obeys_from: now + CONTROL_NOTICE,
+                obeys_from: now + NOTICE,
                 until: now + CONTROL_TIMEOUT,
                 held: Held::default(),
             });
@@ -505,12 +507,14 @@ impl Agent {
 
     fn on_view(&mut self, max_width: u32) {
         let already = self.watched_until.is_some();
-        self.watched_until = Some(Instant::now() + WATCH_TIMEOUT);
-        if already {
-            self.wanted_width = Some(max_width.clamp(64, 1920));
-        } else {
-            // Primero se avisa al alumno; la imagen sale en la siguiente petición.
+        let now = Instant::now();
+        self.watched_until = Some(now + WATCH_TIMEOUT);
+        if !already {
+            // Primero se avisa al alumno, y el aviso necesita un momento para verse.
+            self.shows_from = now + NOTICE;
             self.status.send_modify(|st| st.watched = true);
+        } else if now >= self.shows_from {
+            self.wanted_width = Some(max_width.clamp(64, 1920));
         }
     }
 
@@ -850,6 +854,7 @@ pub async fn run(
         progress,
         last_message: 0,
         watched_until: None,
+        shows_from: Instant::now(),
         control_session: None,
         wanted_width: None,
         uploads_of: String::new(),
