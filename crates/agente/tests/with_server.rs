@@ -461,6 +461,11 @@ async fn chosen_files_are_delivered_and_the_rules_are_enforced() {
         paths: vec![work.clone()],
     };
     student.commands.send(early.clone()).await.unwrap();
+    // Hay que esperar a que el agente la procese: si no, podría atenderla después de
+    // recibir la petición de entrega y subir un archivo de más.
+    while student.commands.capacity() < student.commands.max_capacity() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let hosts = ["pc-01".to_owned(), "pc-09".to_owned()];
     let missing = running
