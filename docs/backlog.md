@@ -10,7 +10,7 @@ Estados: `borrador` → `aprobada` → `en curso` → `en revisión` → `integr
 | F-003 | Mosaico de miniaturas por aula | sí | 1 | borrador |
 | F-004 | Vista y control remoto (multimonitor) | sí | 1 | borrador |
 | F-005 | Distribuir archivos con descarga a elección del alumno | sí | 1 | en revisión |
-| F-006 | Bloquear pantalla y enviar mensajes | sí | 1 | borrador |
+| F-006 | Bloquear pantalla y enviar mensajes | sí | 1 | en revisión |
 | F-007 | Alta de equipos con certificados y MSI desplegable | sí | 1 | borrador |
 | F-008 | Modo demostración (docente o alumno a todos) | sí | 2 | borrador |
 | F-009 | Abrir aplicaciones y sitios web en los equipos | sí | 2 | borrador |

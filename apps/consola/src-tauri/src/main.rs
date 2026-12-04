@@ -48,6 +48,7 @@ struct HostView {
     full_name: Option<String>,
     remaining_ms: Option<i64>,
     captures: Option<i64>,
+    locked: bool,
 }
 
 #[derive(Serialize)]
@@ -115,6 +116,7 @@ async fn overview(shared: tauri::State<'_, Shared>) -> Result<Overview, String> 
                     full_name,
                     remaining_ms: h.remaining_ms,
                     captures: h.captures,
+                    locked: h.locked,
                 }
             })
             .collect(),
@@ -201,6 +203,37 @@ async fn stop_sessions(
     let mut out = Vec::with_capacity(hosts.len());
     for host in hosts {
         let result = app.hub.stop(&host, ACTOR).await;
+        out.push(outcome(host, result));
+    }
+    Ok(out)
+}
+
+/// `text: None` desbloquea.
+#[tauri::command]
+async fn set_lock(
+    shared: tauri::State<'_, Shared>,
+    hosts: Vec<String>,
+    text: Option<String>,
+) -> Result<Vec<Outcome>, String> {
+    let app = running(&shared)?;
+    let mut out = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let result = app.hub.set_lock(&host, text.as_deref()).await;
+        out.push(outcome(host, result));
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn send_message(
+    shared: tauri::State<'_, Shared>,
+    hosts: Vec<String>,
+    text: String,
+) -> Result<Vec<Outcome>, String> {
+    let app = running(&shared)?;
+    let mut out = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let result = app.hub.send_message(&host, &text).await;
         out.push(outcome(host, result));
     }
     Ok(out)
@@ -334,6 +367,8 @@ fn main() {
             extend_sessions,
             stop_sessions,
             send_file,
+            set_lock,
+            send_message,
             open_recordings
         ])
         .run(tauri::generate_context!());

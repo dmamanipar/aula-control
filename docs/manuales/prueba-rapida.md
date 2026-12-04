@@ -56,6 +56,8 @@ Los botones actúan sobre **todos** los equipos, o solo sobre los marcados en la
 | Ampliar | añade minutos a las sesiones en curso |
 | Finalizar | termina antes de tiempo (pide un segundo clic) |
 | Enviar archivo | elige un archivo (hasta 2 GB) y lo pone en la lista de los alumnos |
+| Bloquear / Desbloquear | cubre la pantalla del alumno con el texto indicado |
+| Enviar (mensaje) | muestra un texto hasta que el alumno pulsa Entendido |
 | Abrir grabaciones | abre la carpeta de evidencias |
 
 Con sesiones en curso, cerrar la ventana solo la minimiza. En el alumno, la franja de grabación se puede
@@ -67,6 +69,9 @@ arrastrar a otro sitio de la pantalla. Al terminar la sesión la ventana del alu
 La consola muestra cuántos equipos lo descargaron. Un equipo que no estaba conectado no lo recibe, y al
 reiniciar el servidor hay que volver a enviarlo. Mientras queden archivos sin descargar, la ventana del
 alumno no se oculta.
+
+**Bloqueo.** Es una ventana a pantalla completa: no impide Ctrl+Alt+Supr ni cubre un segundo monitor. Si el
+equipo pierde al docente (red caída o consola cerrada) durante 2 minutos, se desbloquea solo.
 
 Sin interfaz gráfica sigue disponible `aula-servidor <datos> <pki\servidor>`, con órdenes escritas.
 No abra la consola y `aula-servidor` a la vez.

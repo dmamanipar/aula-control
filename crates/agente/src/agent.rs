@@ -21,12 +21,17 @@ use crate::link::{self, Event, Outbox};
 const DEADLINE_GRACE: Duration = Duration::from_secs(3);
 const RESEND_AFTER: Duration = Duration::from_secs(30);
 const HOUSEKEEPING: Duration = Duration::from_millis(250);
+/// Mensajes sin leer que se conservan, y longitud máxima que se muestra.
+const MAX_MESSAGES: usize = 20;
+const MAX_TEXT_CHARS: usize = 500;
 
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub server: SocketAddr,
     /// Carpeta donde se guardan los archivos que el alumno descarga.
     pub downloads: Option<PathBuf>,
+    /// Sin servidor durante este tiempo, el equipo se desbloquea solo.
+    pub lock_grace: Duration,
     /// Capturas sin acuse que se conservan en memoria durante un corte.
     pub max_pending: usize,
     pub max_pending_bytes: usize,
@@ -37,6 +42,7 @@ impl Settings {
         Self {
             server,
             downloads: None,
+            lock_grace: Duration::from_secs(120),
             max_pending: 120,
             max_pending_bytes: 96 * 1024 * 1024,
         }
@@ -65,6 +71,13 @@ pub struct Recording {
     pub ends_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    /// Creciente mientras el agente esté en marcha.
+    pub id: u64,
+    pub text: String,
+}
+
 /// Lo que la ventana del alumno necesita saber.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
@@ -74,6 +87,10 @@ pub struct Status {
     pub recording: Option<Recording>,
     /// En orden de llegada.
     pub files: Vec<FileItem>,
+    /// Texto de la pantalla de bloqueo, si está bloqueado.
+    pub lock: Option<String>,
+    /// Mensajes del docente sin leer.
+    pub messages: Vec<Message>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +102,10 @@ pub enum Command {
     /// El alumno pide un archivo de la lista.
     Download {
         file_id: String,
+    },
+    /// El alumno marca un mensaje como leído.
+    Dismiss {
+        message_id: u64,
     },
 }
 
@@ -114,6 +135,10 @@ fn interrupted() -> FileState {
     }
 }
 
+fn clipped(text: &str) -> String {
+    text.chars().take(MAX_TEXT_CHARS).collect()
+}
+
 fn millis(ms: i64) -> Duration {
     Duration::from_millis(u64::try_from(ms).unwrap_or(0))
 }
@@ -131,6 +156,9 @@ struct Agent {
     gaps: Vec<v1::CaptureGap>,
     offers: HashMap<String, Expected>,
     progress: mpsc::Sender<(String, Update)>,
+    last_message: u64,
+    /// Desde cuándo no hay conexión.
+    lost_at: Option<Instant>,
 }
 
 impl Agent {
@@ -287,6 +315,8 @@ impl Agent {
                 self.status.send_modify(|st| {
                     st.files
                         .retain(|f| matches!(f.state, FileState::Done { .. }));
+                    // Si el bloqueo sigue vigente, llega justo después.
+                    st.lock = None;
                 });
                 let participant = welcome.participant.map(|p| Participant {
                     code: p.code,
@@ -352,6 +382,23 @@ impl Agent {
                 }
                 self.pending
                     .retain(|p| p.capture.seq != ack.seq || p.capture.session_id != ack.session_id);
+            }
+            Body::Lock(lock) => {
+                let text = lock.active.then(|| clipped(&lock.text));
+                self.status.send_modify(|st| st.lock = text);
+            }
+            Body::TextMessage(message) => {
+                self.last_message += 1;
+                let message = Message {
+                    id: self.last_message,
+                    text: clipped(&message.text),
+                };
+                self.status.send_modify(|st| {
+                    st.messages.push(message);
+                    if st.messages.len() > MAX_MESSAGES {
+                        st.messages.remove(0);
+                    }
+                });
             }
             Body::FileOffer(offer) => self.on_offer(offer),
             Body::FileError(error) => self.set_file(
@@ -463,6 +510,11 @@ impl Agent {
         let (code, full_name) = match command {
             Command::Submit { code, full_name } => (code, full_name),
             Command::Download { file_id } => return self.download(file_id),
+            Command::Dismiss { message_id } => {
+                self.status
+                    .send_modify(|st| st.messages.retain(|m| m.id != message_id));
+                return;
+            }
         };
         if self.status.borrow().form.is_none() {
             return;
@@ -483,7 +535,10 @@ impl Agent {
 
     fn on_link(&mut self, event: Event) {
         match event {
-            Event::Connected(outbox) => self.outbox = Some(outbox),
+            Event::Connected(outbox) => {
+                self.outbox = Some(outbox);
+                self.lost_at = None;
+            }
             Event::File(recv) => self.on_file_stream(recv),
             Event::Message(message) => {
                 if let Some(body) = message.body {
@@ -492,6 +547,8 @@ impl Agent {
             }
             Event::Disconnected => {
                 self.outbox = None;
+                // Cada reintento fallido vuelve a avisar: cuenta desde el primero.
+                self.lost_at.get_or_insert_with(Instant::now);
                 self.status.send_modify(|st| {
                     st.connected = false;
                     for file in &mut st.files {
@@ -531,6 +588,8 @@ pub async fn run(
         gaps: Vec::new(),
         offers: HashMap::new(),
         progress,
+        last_message: 0,
+        lost_at: None,
     };
     let mut housekeeping = tokio::time::interval(HOUSEKEEPING);
 
@@ -564,6 +623,13 @@ pub async fn run(
                     agent.stop_recording();
                 }
                 agent.send_pending(true);
+                let abandoned = agent
+                    .lost_at
+                    .is_some_and(|at| at.elapsed() >= agent.settings.lock_grace);
+                if abandoned && agent.status.borrow().lock.is_some() {
+                    warn!("sin servidor: se desbloquea el equipo");
+                    agent.status.send_modify(|st| st.lock = None);
+                }
             }
         }
     }

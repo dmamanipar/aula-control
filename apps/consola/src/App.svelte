@@ -10,6 +10,7 @@
     fullName: string | null;
     remainingMs: number | null;
     captures: number | null;
+    locked: boolean;
   };
   type Outcome = { host: string; error: string | null };
   type SentFile = {
@@ -29,6 +30,8 @@
   let minutes = $state(60);
   let interval = $state(10);
   let extra = $state(10);
+  let message = $state("");
+  let lockText = $state("Atiendan al docente.");
   let notice = $state("");
   let problems = $state<string[]>([]);
   let busy = $state(false);
@@ -127,6 +130,33 @@
       targets.filter((h) => h.connected),
     );
 
+  const lock = () =>
+    order(
+      "set_lock",
+      { text: lockText },
+      "Pantalla bloqueada",
+      targets.filter((h) => h.connected),
+    );
+
+  const unlock = () =>
+    order(
+      "set_lock",
+      { text: null },
+      "Pantalla desbloqueada",
+      targets.filter((h) => h.locked),
+    );
+
+  async function sendMessage(event: SubmitEvent) {
+    event.preventDefault();
+    await order(
+      "send_message",
+      { text: message },
+      "Mensaje enviado",
+      targets.filter((h) => h.connected),
+    );
+    if (problems.length === 0) message = "";
+  }
+
   function megabytes(bytes: number): string {
     return bytes < 1024 * 1024
       ? `${Math.ceil(bytes / 1024)} KB`
@@ -205,6 +235,26 @@
       <h2>4. Archivos</h2>
       <button disabled={busy} onclick={sendFile}>Enviar archivo a {scope}</button>
     </div>
+    <div class="card">
+      <h2>5. Pantallas</h2>
+      <input class="text" aria-label="Texto de bloqueo" maxlength="500" bind:value={lockText} />
+      <button disabled={busy} onclick={lock}>Bloquear a {scope}</button>
+      <button class="plain" disabled={busy || !hosts.some((h) => h.locked)} onclick={unlock}>
+        Desbloquear a {scope}
+      </button>
+    </div>
+    <form class="card" onsubmit={sendMessage}>
+      <h2>6. Mensaje</h2>
+      <input
+        class="text"
+        aria-label="Mensaje"
+        placeholder="Escriba el mensaje…"
+        maxlength="500"
+        required
+        bind:value={message}
+      />
+      <button type="submit" disabled={busy}>Enviar a {scope}</button>
+    </form>
   </section>
 
   {#if notice}
@@ -243,7 +293,9 @@
           </td>
           <td>{h.code ?? "—"}</td>
           <td>{h.fullName ?? "—"}</td>
-          <td class:recording={h.remainingMs != null}>{describe(h)}</td>
+          <td class:recording={h.remainingMs != null}>
+            {describe(h)}{h.locked ? " · Bloqueado" : ""}
+          </td>
           <td class="number">{h.remainingMs != null ? clock(h.remainingMs) : "—"}</td>
           <td class="number">{h.captures ?? "—"}</td>
         </tr>
@@ -324,6 +376,14 @@
     display: flex;
     align-items: center;
     gap: 0.4rem;
+  }
+  input.text {
+    width: 100%;
+    box-sizing: border-box;
+    font: inherit;
+    padding: 0.35rem;
+    border-radius: 6px;
+    border: 1px solid #7f95a8;
   }
   input[type="number"] {
     width: 4.5rem;

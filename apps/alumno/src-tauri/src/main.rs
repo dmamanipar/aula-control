@@ -1,7 +1,7 @@
 //! Ventana del alumno. Dueño: `consola-ui`.
 //!
-//! La ventana cambia según lo que ordene el servidor: espera, formulario a pantalla
-//! completa o barra de grabación (que se despliega para mostrar los archivos). Al terminar una sesión se oculta sola; el agente sigue
+//! La ventana cambia según lo que ordene el servidor: espera, formulario o bloqueo a
+//! pantalla completa, o barra de grabación (que se despliega para mostrar archivos y mensajes). Al terminar una sesión se oculta sola; el agente sigue
 //! conectado y la vuelve a mostrar cuando el docente pida algo. Esto se decide aquí y no en la parte web.
 //!
 //! Límite: un alumno puede terminar el proceso desde el administrador de tareas.
@@ -65,6 +65,14 @@ struct View {
     remaining_ms: Option<u64>,
     files: Vec<FileView>,
     panel: bool,
+    lock: Option<String>,
+    messages: Vec<MessageView>,
+}
+
+#[derive(Serialize)]
+struct MessageView {
+    id: u64,
+    text: String,
 }
 
 #[tauri::command]
@@ -94,6 +102,15 @@ fn get_status(shared: tauri::State<'_, Shared>) -> View {
         })
         .collect();
     View {
+        lock: status.lock,
+        messages: status
+            .messages
+            .into_iter()
+            .map(|m| MessageView {
+                id: m.id,
+                text: m.text,
+            })
+            .collect(),
         files,
         panel: shared.panel.load(Ordering::Relaxed),
         error: shared.error.clone(),
@@ -126,6 +143,11 @@ fn submit(shared: tauri::State<'_, Shared>, code: String, full_name: String) {
 #[tauri::command]
 fn download(shared: tauri::State<'_, Shared>, file_id: String) {
     let _ = shared.commands.try_send(Command::Download { file_id });
+}
+
+#[tauri::command]
+fn dismiss(shared: tauri::State<'_, Shared>, message_id: u64) {
+    let _ = shared.commands.try_send(Command::Dismiss { message_id });
 }
 
 #[tauri::command]
@@ -232,11 +254,14 @@ const FAREWELL: Duration = Duration::from_secs(5);
 enum Mode {
     Idle,
     Form,
+    Locked,
     Recording,
 }
 
 fn mode_of(status: &Status) -> Mode {
-    if status.form.is_some() {
+    if status.lock.is_some() {
+        Mode::Locked
+    } else if status.form.is_some() {
         Mode::Form
     } else if status.recording.is_some() {
         Mode::Recording
@@ -250,7 +275,7 @@ fn size_of(mode: Mode, files: bool, panel: bool) -> LogicalSize<f64> {
     match mode {
         Mode::Idle if files => LogicalSize::new(480.0, 460.0),
         Mode::Idle => LogicalSize::new(440.0, 240.0),
-        Mode::Form => LogicalSize::new(640.0, 520.0),
+        Mode::Form | Mode::Locked => LogicalSize::new(640.0, 520.0),
         Mode::Recording if panel => LogicalSize::new(620.0, 320.0),
         Mode::Recording => LogicalSize::new(620.0, 56.0),
     }
@@ -274,7 +299,7 @@ fn apply(
             window.set_size(size_of(mode, files, false))?;
             window.center()?;
         }
-        Mode::Form => {
+        Mode::Form | Mode::Locked => {
             window.unminimize()?;
             window.set_size(size_of(mode, files, false))?;
             window.center()?;
@@ -308,7 +333,7 @@ fn insist(window: &WebviewWindow, mode: Mode) -> tauri::Result<()> {
         window.show()?;
     }
     window.set_always_on_top(true)?;
-    if mode == Mode::Form {
+    if matches!(mode, Mode::Form | Mode::Locked) {
         window.set_focus()?;
     }
     Ok(())
@@ -321,17 +346,24 @@ async fn supervise(window: WebviewWindow, status: watch::Receiver<Status>) {
     let mut previous = None;
     let mut hide_at: Option<tokio::time::Instant> = None;
     let mut offered = 0;
+    let mut last_message = 0;
+    // Si estaba oculta antes del bloqueo, vuelve a ocultarse al desbloquear.
+    let mut was_hidden = false;
     let mut expanded = false;
     loop {
         tick.tick().await;
-        let (wanted, count, unread) = {
+        let (wanted, count, unread, newest) = {
             let status = status.borrow();
             let unread = status
                 .files
                 .iter()
                 .any(|f| !matches!(f.state, FileState::Done { .. }));
-            (mode_of(&status), status.files.len(), unread)
+            let newest = status.messages.last().map_or(0, |m| m.id);
+            let unread = unread || !status.messages.is_empty();
+            (mode_of(&status), status.files.len(), unread, newest)
         };
+        let message = newest > last_message;
+        last_message = last_message.max(newest);
         let arrived = count > offered;
         offered = count;
         let panel = &window.state::<Shared>().inner().panel;
@@ -345,7 +377,11 @@ async fn supervise(window: WebviewWindow, status: watch::Receiver<Status>) {
             };
             recovered.and_then(|()| insist(&window, current))
         } else {
-            let finished = current == Mode::Recording && wanted == Mode::Idle;
+            if wanted == Mode::Locked {
+                was_hidden = !window.is_visible().unwrap_or(true);
+            }
+            let finished = wanted == Mode::Idle
+                && (current == Mode::Recording || (current == Mode::Locked && was_hidden));
             hide_at = finished.then(|| tokio::time::Instant::now() + FAREWELL);
             current = wanted;
             previous = None;
@@ -355,6 +391,10 @@ async fn supervise(window: WebviewWindow, status: watch::Receiver<Status>) {
         };
         // Desplegar o recoger la lista bajo la franja, y avisar de archivos nuevos.
         let result = result.and_then(|()| {
+            // Un mensaje nuevo se muestra sin que el alumno tenga que buscarlo.
+            if message && current == Mode::Recording {
+                panel.store(true, Ordering::Relaxed);
+            }
             let open = current == Mode::Recording && panel.load(Ordering::Relaxed);
             if open != expanded {
                 expanded = open;
@@ -364,8 +404,11 @@ async fn supervise(window: WebviewWindow, status: watch::Receiver<Status>) {
                     window.set_position(PhysicalPosition::new(x, y))?;
                 }
             }
-            if arrived && current == Mode::Idle {
-                hide_at = None;
+            if (arrived || message) && current == Mode::Idle {
+                // Si estaba oculta (o por ocultarse), volverá a ocultarse tras atenderlo.
+                if hide_at.is_some() || !window.is_visible()? {
+                    hide_at = Some(tokio::time::Instant::now() + FAREWELL);
+                }
                 window.set_size(size_of(current, true, false))?;
                 window.unminimize()?;
                 window.show()?;
@@ -435,7 +478,7 @@ fn start_agent(
 }
 
 fn main() {
-    let (commands, command_rx) = mpsc::channel(1);
+    let (commands, command_rx) = mpsc::channel(8);
     let (status_tx, status) = watch::channel(Status::default());
 
     let mut builder = tauri::Builder::default();
@@ -486,6 +529,7 @@ fn main() {
             submit,
             drag,
             download,
+            dismiss,
             set_panel,
             open_downloads
         ])

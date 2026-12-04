@@ -341,3 +341,73 @@ async fn a_damaged_partial_download_is_rejected_and_can_be_retried() {
     let saved = std::fs::read_to_string(downloads.join("datos.txt")).unwrap();
     assert_eq!(saved, "contenido correcto");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lock_survives_a_reconnection_and_messages_wait_to_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::create(&dir.path().join("pki")).unwrap();
+    let running = start_server(&ca, dir.path(), "127.0.0.1:0".parse().unwrap()).await;
+    let address = running.endpoint.local_addr().unwrap();
+    let mut student = start_agent(&ca, address, 0..0);
+    student.until("conexión", |s| s.connected).await;
+
+    assert!(running.hub.send_message("pc-01", "   ").await.is_err());
+    let long = "a".repeat(501);
+    assert!(running.hub.set_lock("pc-01", Some(&long)).await.is_err());
+    assert!(running.hub.send_message("pc-09", "hola").await.is_err());
+
+    running
+        .hub
+        .set_lock("pc-01", Some("Atiendan"))
+        .await
+        .unwrap();
+    student
+        .until("bloqueo", |s| s.lock.as_deref() == Some("Atiendan"))
+        .await;
+    assert!(running.hub.hosts().await.unwrap()[0].locked);
+
+    // Una segunda conexión del mismo equipo recibe el bloqueo vigente.
+    let mut again = start_agent(&ca, address, 0..0);
+    again
+        .until("bloqueo al reconectar", |s| s.lock.is_some())
+        .await;
+    drop(student);
+
+    running.hub.set_lock("pc-01", None).await.unwrap();
+    again.until("desbloqueo", |s| s.lock.is_none()).await;
+
+    running
+        .hub
+        .send_message("pc-01", " Quedan 5 minutos ")
+        .await
+        .unwrap();
+    let status = again.until("mensaje", |s| !s.messages.is_empty()).await;
+    assert_eq!(status.messages[0].text, "Quedan 5 minutos");
+    let read = Command::Dismiss {
+        message_id: status.messages[0].id,
+    };
+    again.commands.send(read).await.unwrap();
+    again.until("leído", |s| s.messages.is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_computer_unlocks_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::create(&dir.path().join("pki")).unwrap();
+    let running = start_server(&ca, dir.path(), "127.0.0.1:0".parse().unwrap()).await;
+    let mut settings = Settings::new(running.endpoint.local_addr().unwrap());
+    settings.lock_grace = Duration::from_secs(3);
+    let mut student = start_with(&ca, "pc-01", settings, 0..0);
+    student.until("conexión", |s| s.connected).await;
+    running
+        .hub
+        .set_lock("pc-01", Some("Atiendan"))
+        .await
+        .unwrap();
+    student.until("bloqueo", |s| s.lock.is_some()).await;
+
+    running.endpoint.close(0u32.into(), b"corte");
+    student.until("desconexión", |s| !s.connected).await;
+    assert!(student.status.borrow().lock.is_some());
+    student.until("desbloqueo", |s| s.lock.is_none()).await;
+}

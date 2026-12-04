@@ -19,6 +19,8 @@
     remainingMs: number | null;
     files: SharedFile[];
     panel: boolean;
+    lock: string | null;
+    messages: { id: number; text: string }[];
   };
 
   let status = $state<Status | null>(null);
@@ -28,7 +30,9 @@
   let finished = $state(false);
 
   const recording = $derived(status?.remainingMs != null);
-  const pending = $derived(status?.files.some((f) => f.state !== "done") ?? false);
+  const pending = $derived(
+    (status?.files.some((f) => f.state !== "done") ?? false) || (status?.messages.length ?? 0) > 0,
+  );
 
   function megabytes(bytes: number): string {
     return bytes < 1024 * 1024
@@ -39,6 +43,15 @@
   async function download(fileId: string) {
     await invoke("download", { fileId });
     await refresh();
+  }
+
+  async function dismiss(messageId: number) {
+    await invoke("dismiss", { messageId });
+    await refresh();
+    // Sin nada más que leer, la franja vuelve a su tamaño.
+    if (status?.panel && status.messages.length === 0 && status.files.length === 0) {
+      await togglePanel();
+    }
   }
 
   async function togglePanel() {
@@ -88,6 +101,22 @@
   });
 </script>
 
+{#snippet messageList()}
+  {#if status && status.messages.length > 0}
+    <section role="alert">
+      <h2>Mensaje del docente</h2>
+      <ul>
+        {#each status.messages as m (m.id)}
+          <li>
+            <span class="name message">{m.text}</span>
+            <button type="button" onclick={() => dismiss(m.id)}>Entendido</button>
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
+{/snippet}
+
 {#snippet fileList()}
   {#if status && status.files.length > 0}
     <section>
@@ -123,8 +152,17 @@
     <h1>No se pudo iniciar</h1>
     <p class="error">{status.error}</p>
   </main>
+{:else if status.lock !== null}
+  <main class="locked">
+    <h1>Pantalla bloqueada</h1>
+    <p class="message">{status.lock}</p>
+    {#if recording}<p class="live">● Su pantalla se está grabando</p>{/if}
+    {#if !status.connected}<p>Sin conexión. Se desbloqueará sola en unos minutos.</p>{/if}
+    {@render messageList()}
+  </main>
 {:else if status.form}
   <main>
+    {@render messageList()}
     <form onsubmit={send}>
       <h1>Identificación del participante</h1>
       <p>El docente solicita sus datos para continuar.</p>
@@ -158,23 +196,28 @@
       {status.participant ? `${status.participant.code} · ${status.participant.fullName}` : ""}
       {status.connected ? "" : " (sin conexión)"}
     </span>
-    {#if status.files.length > 0}
+    {#if status.files.length > 0 || status.messages.length > 0}
       <button
         type="button"
         class="toggle"
         onmousedown={(e) => e.stopPropagation()}
         onclick={togglePanel}
       >
-        Archivos ({status.files.length}) {status.panel ? "▲" : "▼"}
+        {status.files.length > 0 ? `Archivos (${status.files.length})` : "Mensajes"}
+        {status.panel ? "▲" : "▼"}
       </button>
     {/if}
   </header>
-  {#if status.panel}{@render fileList()}{/if}
+  {#if status.panel}
+    {@render messageList()}
+    {@render fileList()}
+  {/if}
 {:else if finished}
   <main>
     <h1>La sesión ha terminado</h1>
     <p>Ya no se está grabando su pantalla.</p>
     {#if !pending}<p>Esta ventana se cerrará sola.</p>{/if}
+    {@render messageList()}
     {@render fileList()}
   </main>
 {:else}
@@ -185,6 +228,7 @@
       <p>{status.participant.code} · {status.participant.fullName}</p>
     {/if}
     <p>No se está grabando su pantalla.</p>
+    {@render messageList()}
     {@render fileList()}
   </main>
 {/if}
@@ -301,6 +345,14 @@
   }
   .plain {
     background: #2c465c;
+  }
+  .message {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 1.1rem;
+  }
+  .locked h1 {
+    font-size: 2rem;
   }
   .grip {
     opacity: 0.6;

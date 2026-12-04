@@ -31,6 +31,8 @@ const CLOCK_PERIOD: Duration = Duration::from_millis(200);
 const RESYNC_PERIOD: Duration = Duration::from_secs(20);
 const OUTBOX: usize = 64;
 const FILE_BLOCK: usize = 256 * 1024;
+/// Longitud máxima de un mensaje o del texto de bloqueo.
+pub const MAX_TEXT_CHARS: usize = 500;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CommandError {
@@ -38,6 +40,8 @@ pub enum CommandError {
     NotConnected(String),
     #[error("el equipo {0} tiene el formulario sin completar")]
     PendingForm(String),
+    #[error("el texto está vacío o supera los 500 caracteres")]
+    BadText,
     #[error("no se pudo preparar el archivo: {0}")]
     File(std::io::Error),
     #[error(transparent)]
@@ -61,6 +65,7 @@ pub struct HostStatus {
     pub remaining_ms: Option<i64>,
     /// Capturas guardadas en la sesión en curso.
     pub captures: Option<i64>,
+    pub locked: bool,
 }
 
 #[derive(Debug)]
@@ -91,6 +96,8 @@ struct State {
     next_generation: u64,
     /// En orden de envío.
     offers: Vec<Offer>,
+    /// Equipos bloqueados y el texto que ven. Se pierde al reiniciar el servidor.
+    locks: HashMap<String, String>,
 }
 
 impl State {
@@ -98,6 +105,14 @@ impl State {
         if let Some(agent) = self.agents.get(host) {
             agent.send(0, body);
         }
+    }
+
+    fn lock_state(&self, host: &str) -> Body {
+        let text = self.locks.get(host);
+        Body::Lock(v1::Lock {
+            active: text.is_some(),
+            text: text.cloned().unwrap_or_default(),
+        })
     }
 
     fn offer(&mut self, file_id: &str) -> Option<&mut Offer> {
@@ -309,6 +324,9 @@ impl Hub {
         );
         if state.pending_forms.contains(host) {
             agent.send(0, Body::RegistrationRequest(RegistrationRequest::default()));
+        }
+        if state.locks.contains_key(host) {
+            agent.send(0, state.lock_state(host));
         }
         // El agente descarta las que ya conoce.
         for offer in state.offers.iter().filter(|o| o.hosts.contains_key(host)) {
@@ -609,6 +627,37 @@ impl Hub {
         Ok(session)
     }
 
+    /// Bloquea (`Some(texto)`) o desbloquea. Desbloquear se admite aunque el equipo
+    /// no esté conectado.
+    pub async fn set_lock(&self, host: &str, text: Option<&str>) -> Result<(), CommandError> {
+        let text = text.map(checked_text).transpose()?;
+        let mut state = self.state.lock().await;
+        match text {
+            Some(text) => {
+                if !state.agents.contains_key(host) {
+                    return Err(CommandError::NotConnected(host.to_owned()));
+                }
+                state.locks.insert(host.to_owned(), text);
+            }
+            None => {
+                state.locks.remove(host);
+            }
+        }
+        let message = state.lock_state(host);
+        state.send(host, message);
+        Ok(())
+    }
+
+    pub async fn send_message(&self, host: &str, text: &str) -> Result<(), CommandError> {
+        let text = checked_text(text)?;
+        let state = self.state.lock().await;
+        if !state.agents.contains_key(host) {
+            return Err(CommandError::NotConnected(host.to_owned()));
+        }
+        state.send(host, Body::TextMessage(v1::TextMessage { text }));
+        Ok(())
+    }
+
     /// Copia el archivo y lo ofrece a los equipos conectados de `hosts`.
     /// Devuelve los que no estaban conectados.
     pub async fn offer_file(
@@ -679,10 +728,19 @@ impl Hub {
                 participant,
                 remaining_ms: live.get(host).map(|s| s.remaining_ms(now_ms())),
                 captures,
+                locked: state.locks.contains_key(host),
             });
         }
         Ok(out)
     }
+}
+
+fn checked_text(text: &str) -> Result<String, CommandError> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
+        return Err(CommandError::BadText);
+    }
+    Ok(text.to_owned())
 }
 
 /// Envía un archivo por su propio stream y espera a que el equipo lo reciba entero.
