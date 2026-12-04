@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use aula_protocolo::quic;
 use aula_seguridad::Identity;
+use aula_servidor::deliveries::DeliveryRequest;
 use aula_servidor::files::Delivery;
 use aula_servidor::net::{CommandError, Hub};
 use aula_servidor::sessions::SessionParams;
@@ -49,6 +50,7 @@ struct HostView {
     remaining_ms: Option<i64>,
     captures: Option<i64>,
     locked: bool,
+    delivered: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -117,6 +119,7 @@ async fn overview(shared: tauri::State<'_, Shared>) -> Result<Overview, String> 
                     remaining_ms: h.remaining_ms,
                     captures: h.captures,
                     locked: h.locked,
+                    delivered: h.delivered,
                 }
             })
             .collect(),
@@ -239,6 +242,60 @@ async fn send_message(
     Ok(out)
 }
 
+#[tauri::command]
+async fn request_delivery(
+    shared: tauri::State<'_, Shared>,
+    hosts: Vec<String>,
+    instructions: String,
+    extensions: String,
+    max_megabytes: u64,
+) -> Result<Vec<Outcome>, String> {
+    let app = running(&shared)?;
+    let request = DeliveryRequest {
+        instructions,
+        extensions: extensions
+            .split([',', ' ', ';'])
+            .map(str::to_owned)
+            .collect(),
+        max_total_bytes: max_megabytes.saturating_mul(1024 * 1024),
+    };
+    let missing = app
+        .hub
+        .request_delivery(&hosts, request)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(hosts
+        .into_iter()
+        .map(|host| Outcome {
+            error: missing
+                .contains(&host)
+                .then(|| "no está conectado".to_owned()),
+            host,
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn close_delivery(
+    shared: tauri::State<'_, Shared>,
+    hosts: Vec<String>,
+) -> Result<Vec<Outcome>, String> {
+    let app = running(&shared)?;
+    let mut out = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        app.hub.close_delivery(&host).await;
+        out.push(Outcome { host, error: None });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn open_deliveries(shared: tauri::State<'_, Shared>) -> Result<(), String> {
+    let folder = running(&shared)?.server.data_dir().join("entregas");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    open_folder(&folder)
+}
+
 /// El docente elige el archivo en el diálogo del sistema. `None` si lo cancela.
 /// `path` solo se admite en compilaciones de depuración, para las pruebas.
 #[tauri::command]
@@ -282,7 +339,10 @@ async fn send_file(
 
 #[tauri::command]
 fn open_recordings(shared: tauri::State<'_, Shared>) -> Result<(), String> {
-    let folder = &running(&shared)?.recordings;
+    open_folder(&running(&shared)?.recordings)
+}
+
+fn open_folder(folder: &std::path::Path) -> Result<(), String> {
     let program = if cfg!(windows) {
         "explorer"
     } else if cfg!(target_os = "macos") {
@@ -368,6 +428,9 @@ fn main() {
             stop_sessions,
             send_file,
             set_lock,
+            request_delivery,
+            close_delivery,
+            open_deliveries,
             send_message,
             open_recordings
         ])

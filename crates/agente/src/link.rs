@@ -19,6 +19,8 @@ pub(crate) const RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub(crate) struct Outbox {
+    /// Para abrir los streams de las entregas.
+    pub connection: Connection,
     pub control: mpsc::UnboundedSender<Body>,
     pub media: mpsc::UnboundedSender<v1::Capture>,
 }
@@ -74,6 +76,7 @@ async fn session(
     });
 
     let outbox = Outbox {
+        connection: connection.clone(),
         control: control_tx,
         media: media_tx,
     };

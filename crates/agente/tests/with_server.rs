@@ -7,10 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aula_agente::{run, Command, FileState, Settings, Status};
+use aula_agente::{run, Command, FileState, Settings, Status, UploadState};
 use aula_captura::{Capturador, ErrorCaptura, Frame, Geometria};
 use aula_protocolo::quic;
 use aula_seguridad::Ca;
+use aula_servidor::deliveries::DeliveryRequest;
 use aula_servidor::files::Delivery;
 use aula_servidor::net::Hub;
 use aula_servidor::sessions::SessionParams;
@@ -410,4 +411,142 @@ async fn an_abandoned_computer_unlocks_itself() {
     student.until("desconexión", |s| !s.connected).await;
     assert!(student.status.borrow().lock.is_some());
     student.until("desbloqueo", |s| s.lock.is_none()).await;
+}
+
+fn request(extensions: &[&str], max_total_bytes: u64) -> DeliveryRequest {
+    DeliveryRequest {
+        instructions: "Suban la práctica".into(),
+        extensions: extensions.iter().map(|e| (*e).to_owned()).collect(),
+        max_total_bytes,
+    }
+}
+
+fn find(root: &Path, name: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if entry.path().is_dir() {
+            found.extend(find(&entry.path(), name));
+        } else if entry.file_name() == name {
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
+fn finished(s: &Status) -> bool {
+    s.uploads
+        .iter()
+        .all(|u| !matches!(u.state, UploadState::Sending { .. }))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn chosen_files_are_delivered_and_the_rules_are_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::create(&dir.path().join("pki")).unwrap();
+    let running = start_server(&ca, dir.path(), "127.0.0.1:0".parse().unwrap()).await;
+    let address = running.endpoint.local_addr().unwrap();
+    let mut student = start_agent(&ca, address, 0..0);
+    student.register(&running).await;
+    let content: Vec<u8> = (0..2_500_000_u32).map(|i| (i % 249) as u8).collect();
+    let work = dir.path().join("práctica.pdf");
+    std::fs::write(&work, &content).unwrap();
+    let program = dir.path().join("juego.exe");
+    std::fs::write(&program, "no").unwrap();
+    let huge = dir.path().join("enorme.pdf");
+    std::fs::write(&huge, vec![0; 4_000_000]).unwrap();
+
+    // Sin entrega abierta no sale nada.
+    let early = Command::Deliver {
+        paths: vec![work.clone()],
+    };
+    student.commands.send(early.clone()).await.unwrap();
+
+    let hosts = ["pc-01".to_owned(), "pc-09".to_owned()];
+    let missing = running
+        .hub
+        .request_delivery(&hosts, request(&[".PDF"], 6_000_000))
+        .await
+        .unwrap();
+    assert_eq!(missing, ["pc-09".to_owned()]);
+    let status = student.until("petición", |s| s.collect.is_some()).await;
+    assert!(status.uploads.is_empty());
+    assert_eq!(status.collect.unwrap().extensions, ["pdf"]);
+    assert_eq!(running.hub.hosts().await.unwrap()[0].delivered, Some(0));
+
+    let paths = vec![work.clone(), program, huge];
+    student
+        .commands
+        .send(Command::Deliver { paths })
+        .await
+        .unwrap();
+    let status = student
+        .until("respuesta", |s| s.uploads.len() == 3 && finished(s))
+        .await;
+    let state = |name: &str| {
+        status
+            .uploads
+            .iter()
+            .find(|u| u.name == name)
+            .map(|u| u.state.clone())
+            .unwrap()
+    };
+    // Los dos .pdf compiten por el cupo de 6 MB: entra uno u otro, nunca ambos.
+    assert!(matches!(state("juego.exe"), UploadState::Failed { .. }));
+    let accepted = status
+        .uploads
+        .iter()
+        .filter(|u| u.state == UploadState::Done)
+        .count();
+    assert_eq!(accepted, 1, "{status:?}");
+    assert_eq!(running.hub.hosts().await.unwrap()[0].delivered, Some(1));
+
+    let root = dir.path().join("entregas");
+    assert!(find(&root, "juego.exe").is_empty());
+    if state("práctica.pdf") == UploadState::Done {
+        let saved = find(&root, "práctica.pdf");
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), content);
+        let folder = saved[0].parent().unwrap();
+        assert!(
+            folder.ends_with("pc-01_2024-017_Ana_Ruiz_Quispe"),
+            "{folder:?}"
+        );
+        let log = std::fs::read_to_string(folder.join("entregas.jsonl")).unwrap();
+        assert!(log.contains("práctica.pdf"));
+    }
+
+    running.hub.close_delivery("pc-01").await;
+    student.until("cierre", |s| s.collect.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delivering_twice_keeps_both_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::create(&dir.path().join("pki")).unwrap();
+    let running = start_server(&ca, dir.path(), "127.0.0.1:0".parse().unwrap()).await;
+    let address = running.endpoint.local_addr().unwrap();
+    let mut student = start_agent(&ca, address, 0..0);
+    student.until("conexión", |s| s.connected).await;
+    running
+        .hub
+        .request_delivery(&["pc-01".to_owned()], request(&[], 1_000))
+        .await
+        .unwrap();
+    student.until("petición", |s| s.collect.is_some()).await;
+    let work = dir.path().join("a.txt");
+    for (n, text) in [(1, "primera"), (2, "segunda")] {
+        std::fs::write(&work, text).unwrap();
+        let paths = vec![work.clone()];
+        student
+            .commands
+            .send(Command::Deliver { paths })
+            .await
+            .unwrap();
+        student
+            .until("entrega", |s| s.uploads.len() == n && finished(s))
+            .await;
+    }
+    let root = dir.path().join("entregas");
+    let first = std::fs::read_to_string(&find(&root, "a.txt")[0]).unwrap();
+    let second = std::fs::read_to_string(&find(&root, "a (2).txt")[0]).unwrap();
+    assert_eq!((first.as_str(), second.as_str()), ("primera", "segunda"));
 }

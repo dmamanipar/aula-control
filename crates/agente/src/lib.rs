@@ -9,6 +9,8 @@ mod agent;
 mod capture;
 mod files;
 mod link;
+mod upload;
 
 pub use agent::{run, Command, Form, Message, Participant, Recording, Settings, Status};
 pub use files::{FileItem, FileState};
+pub use upload::{Collect, Upload, UploadState};

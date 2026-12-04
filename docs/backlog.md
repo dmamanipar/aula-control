@@ -14,7 +14,7 @@ Estados: `borrador` → `aprobada` → `en curso` → `en revisión` → `integr
 | F-007 | Alta de equipos con certificados y MSI desplegable | sí | 1 | borrador |
 | F-008 | Modo demostración (docente o alumno a todos) | sí | 2 | borrador |
 | F-009 | Abrir aplicaciones y sitios web en los equipos | sí | 2 | borrador |
-| F-010 | Recolectar archivos (entregas) | sí | 2 | borrador |
+| F-010 | Recolectar archivos (entregas) | sí | 2 | en revisión |
 | F-011 | Encender (WoL), reiniciar, apagar, cerrar sesión | sí | 2 | borrador |
 | F-012 | Agente para Linux X11 | sí | 2 | borrador |
 | F-013 | Captura del escritorio seguro (UAC, inicio de sesión) | sí | 2 | borrador |

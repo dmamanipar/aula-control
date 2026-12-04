@@ -17,10 +17,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use aula_agente::{Command, FileState, Settings, Status};
+use aula_agente::{Command, FileState, Settings, Status, UploadState};
 use aula_seguridad::Identity;
 use serde::Serialize;
 use tauri::{LogicalSize, Manager, PhysicalPosition, WebviewWindow, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{mpsc, watch};
 
 struct Shared {
@@ -67,6 +68,26 @@ struct View {
     panel: bool,
     lock: Option<String>,
     messages: Vec<MessageView>,
+    collect: Option<CollectView>,
+    uploads: Vec<UploadView>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CollectView {
+    instructions: String,
+    extensions: Vec<String>,
+    max_total_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct UploadView {
+    id: String,
+    name: String,
+    size: u64,
+    state: &'static str,
+    sent: u64,
+    detail: String,
 }
 
 #[derive(Serialize)]
@@ -101,7 +122,32 @@ fn get_status(shared: tauri::State<'_, Shared>) -> View {
             }
         })
         .collect();
+    let uploads = status
+        .uploads
+        .into_iter()
+        .map(|u| {
+            let (state, sent, detail) = match u.state {
+                UploadState::Sending { sent } => ("sending", sent, String::new()),
+                UploadState::Done => ("done", u.size, String::new()),
+                UploadState::Failed { reason } => ("failed", 0, reason),
+            };
+            UploadView {
+                id: u.id,
+                name: u.name,
+                size: u.size,
+                state,
+                sent,
+                detail,
+            }
+        })
+        .collect();
     View {
+        uploads,
+        collect: status.collect.map(|c| CollectView {
+            instructions: c.instructions,
+            extensions: c.extensions,
+            max_total_bytes: c.max_total_bytes,
+        }),
         lock: status.lock,
         messages: status
             .messages
@@ -143,6 +189,37 @@ fn submit(shared: tauri::State<'_, Shared>, code: String, full_name: String) {
 #[tauri::command]
 fn download(shared: tauri::State<'_, Shared>, file_id: String) {
     let _ = shared.commands.try_send(Command::Download { file_id });
+}
+
+/// El alumno elige qué entregar en el diálogo del sistema; nada sale sin elegirlo.
+/// `paths` solo se admite en compilaciones de depuración, para las pruebas.
+#[tauri::command]
+async fn deliver(
+    window: WebviewWindow,
+    shared: tauri::State<'_, Shared>,
+    paths: Option<Vec<PathBuf>>,
+) -> Result<(), String> {
+    let paths = match paths.filter(|_| cfg!(debug_assertions)) {
+        Some(paths) => paths,
+        None => window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Archivos para entregar")
+            .blocking_pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|f| f.into_path().ok())
+            .collect(),
+    };
+    if paths.is_empty() {
+        return Ok(());
+    }
+    shared
+        .commands
+        .send(Command::Deliver { paths })
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -276,7 +353,7 @@ fn size_of(mode: Mode, files: bool, panel: bool) -> LogicalSize<f64> {
         Mode::Idle if files => LogicalSize::new(480.0, 460.0),
         Mode::Idle => LogicalSize::new(440.0, 240.0),
         Mode::Form | Mode::Locked => LogicalSize::new(640.0, 520.0),
-        Mode::Recording if panel => LogicalSize::new(620.0, 320.0),
+        Mode::Recording if panel => LogicalSize::new(620.0, 420.0),
         Mode::Recording => LogicalSize::new(620.0, 56.0),
     }
 }
@@ -347,22 +424,37 @@ async fn supervise(window: WebviewWindow, status: watch::Receiver<Status>) {
     let mut hide_at: Option<tokio::time::Instant> = None;
     let mut offered = 0;
     let mut last_message = 0;
+    let mut last_collect = String::new();
     // Si estaba oculta antes del bloqueo, vuelve a ocultarse al desbloquear.
     let mut was_hidden = false;
     let mut expanded = false;
     loop {
         tick.tick().await;
-        let (wanted, count, unread, newest) = {
+        let (wanted, count, unread, newest, collect) = {
             let status = status.borrow();
             let unread = status
                 .files
                 .iter()
                 .any(|f| !matches!(f.state, FileState::Done { .. }));
             let newest = status.messages.last().map_or(0, |m| m.id);
-            let unread = unread || !status.messages.is_empty();
-            (mode_of(&status), status.files.len(), unread, newest)
+            // Una entrega abierta sin nada recibido, o a medias, sigue pendiente.
+            let sending = status
+                .uploads
+                .iter()
+                .any(|u| matches!(u.state, UploadState::Sending { .. }));
+            let nothing = !status.uploads.iter().any(|u| u.state == UploadState::Done);
+            let owed = status.collect.is_some() && (sending || nothing);
+            let unread = unread || owed || !status.messages.is_empty();
+            let collect = status.collect.as_ref().map(|c| c.id.clone());
+            // Para el tamaño, una entrega ocupa sitio como un archivo.
+            let listed = status.files.len() + usize::from(collect.is_some());
+            (mode_of(&status), listed, unread, newest, collect)
         };
-        let message = newest > last_message;
+        let requested = collect.as_ref().is_some_and(|id| *id != last_collect);
+        if let Some(id) = collect {
+            last_collect = id;
+        }
+        let message = requested || newest > last_message;
         last_message = last_message.max(newest);
         let arrived = count > offered;
         offered = count;
@@ -484,6 +576,7 @@ fn main() {
     let mut builder = tauri::Builder::default();
     // Con la ventana oculta, volver a abrir el programa la muestra en lugar de crear
     // una segunda copia. En modo de prueba se permiten varias.
+    builder = builder.plugin(tauri_plugin_dialog::init());
     if !test_mode() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _dir| {
             if let Some(window) = app.get_webview_window("main") {
@@ -530,6 +623,7 @@ fn main() {
             drag,
             download,
             dismiss,
+            deliver,
             set_panel,
             open_downloads
         ])

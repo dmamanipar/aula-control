@@ -21,9 +21,10 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{mpsc, Mutex};
 use tracing::{info, warn};
 
+use crate::deliveries::{self, Collect, DeliveryRequest};
 use crate::files::{self, Delivery, FileInfo, Offer};
 use crate::registration::Participant;
-use crate::sessions::{CaptureInput, SessionParams};
+use crate::sessions::{safe_name, CaptureInput, SessionParams};
 use crate::{now_ms, Server, ServerError, Session};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,6 +43,8 @@ pub enum CommandError {
     PendingForm(String),
     #[error("el texto está vacío o supera los 500 caracteres")]
     BadText,
+    #[error("el tamaño máximo debe estar entre 1 byte y 2 GB")]
+    BadLimit,
     #[error("no se pudo preparar el archivo: {0}")]
     File(std::io::Error),
     #[error(transparent)]
@@ -66,6 +69,8 @@ pub struct HostStatus {
     /// Capturas guardadas en la sesión en curso.
     pub captures: Option<i64>,
     pub locked: bool,
+    /// Archivos recibidos en la entrega abierta, si hay una.
+    pub delivered: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -98,6 +103,8 @@ struct State {
     offers: Vec<Offer>,
     /// Equipos bloqueados y el texto que ven. Se pierde al reiniciar el servidor.
     locks: HashMap<String, String>,
+    /// Entrega abierta de cada equipo.
+    collects: HashMap<String, Collect>,
 }
 
 impl State {
@@ -269,6 +276,10 @@ impl Hub {
             self.clone()
                 .receive_media(host.to_owned(), connection.clone()),
         );
+        let uploads = tokio::spawn(
+            self.clone()
+                .receive_uploads(host.to_owned(), connection.clone()),
+        );
         let result = async {
             while let Some(message) = recv.recv().await? {
                 self.handle(host, generation, message).await?;
@@ -281,6 +292,7 @@ impl Hub {
         // y la base de datos. Al cerrar la conexión termina sola.
         connection.close(VarInt::from_u32(0), b"fin");
         let _ = media.await;
+        let _ = uploads.await;
         writer.abort();
         let mut state = self.state.lock().await;
         if state
@@ -324,6 +336,9 @@ impl Hub {
         );
         if state.pending_forms.contains(host) {
             agent.send(0, Body::RegistrationRequest(RegistrationRequest::default()));
+        }
+        if let Some(collect) = state.collects.get(host) {
+            agent.send(0, Body::FileCollectRequest(collect.message()));
         }
         if state.locks.contains_key(host) {
             agent.send(0, state.lock_state(host));
@@ -370,6 +385,8 @@ impl Hub {
             Some(Body::FileRequest(request)) => {
                 self.requested(host, generation, request).await;
             }
+            // El alumno anuncia un archivo que quiere entregar.
+            Some(Body::FileOffer(offer)) => self.announced(host, offer).await,
             // El agente rechazó lo recibido (huella o tamaño).
             Some(Body::FileError(error)) => {
                 warn!(%host, "descarga fallida: {}", error.reason);
@@ -432,6 +449,96 @@ impl Hub {
             };
             hub.mark(&host, &info.id, delivery).await;
         });
+    }
+
+    async fn announced(&self, host: &str, offer: v1::FileOffer) {
+        let mut state = self.state.lock().await;
+        let admitted = match state.collects.get_mut(host) {
+            Some(collect) => collect.admit(&offer),
+            None => Err("no hay ninguna entrega abierta"),
+        };
+        let reply = match admitted {
+            Ok(()) => Body::FileRequest(v1::FileRequest {
+                file_id: offer.file_id,
+                offset: 0,
+            }),
+            Err(reason) => {
+                warn!(%host, "entrega rechazada: {reason}");
+                Body::FileError(v1::FileError {
+                    file_id: offer.file_id,
+                    reason: reason.to_owned(),
+                })
+            }
+        };
+        state.send(host, reply);
+    }
+
+    /// Streams de entrega: bidireccionales, posteriores al de control.
+    async fn receive_uploads(self: Arc<Self>, host: String, connection: Connection) {
+        let mut tasks = tokio::task::JoinSet::new();
+        while let Ok((send, recv)) = connection.accept_bi().await {
+            let send = FramedSend::new(send, Channel::File);
+            let recv = FramedRecv::new(recv, Channel::File);
+            tasks.spawn(self.clone().receive_upload(host.clone(), send, recv));
+            while tasks.try_join_next().is_some() {}
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+
+    async fn receive_upload(self: Arc<Self>, host: String, send: FramedSend, mut recv: FramedRecv) {
+        let Ok(Some(first)) = recv.recv().await else {
+            return;
+        };
+        let Some(first) = first.body else {
+            return;
+        };
+        let file_id = match &first {
+            Body::FileChunk(chunk) => chunk.file_id.clone(),
+            Body::FileDone(done) => done.file_id.clone(),
+            _ => return,
+        };
+        // Solo lo que se anunció y aceptó, y una única vez.
+        let claimed = {
+            let mut state = self.state.lock().await;
+            state.collects.get_mut(&host).and_then(|c| {
+                let incoming = c.files.get_mut(&file_id)?;
+                if incoming.receiving || incoming.done {
+                    return None;
+                }
+                incoming.receiving = true;
+                Some((c.id.clone(), c.folder.clone(), incoming.clone()))
+            })
+        };
+        let Some((collect_id, folder, incoming)) = claimed else {
+            warn!(%host, "envió un archivo no aceptado");
+            return;
+        };
+        let result =
+            deliveries::receive(&mut recv, first, &host, &folder, &file_id, &incoming).await;
+        {
+            let mut state = self.state.lock().await;
+            let current = state.collects.get_mut(&host).filter(|c| c.id == collect_id);
+            if let Some(collect) = current {
+                if result.is_err() {
+                    // Libera el cupo para que pueda reintentar.
+                    collect.files.remove(&file_id);
+                } else if let Some(f) = collect.files.get_mut(&file_id) {
+                    f.done = true;
+                }
+            }
+            if let Err(reason) = &result {
+                warn!(%host, "entrega fallida: {reason}");
+                let error = v1::FileError {
+                    file_id: file_id.clone(),
+                    reason: reason.clone(),
+                };
+                state.send(&host, Body::FileError(error));
+            }
+        }
+        if result.is_ok() {
+            info!(%host, file = %incoming.name, "entrega recibida");
+            deliveries::confirm(send, &file_id, &incoming.sha256).await;
+        }
     }
 
     async fn submit(
@@ -691,6 +798,61 @@ impl Hub {
         Ok((info, missing))
     }
 
+    /// Pide una entrega a los equipos conectados. Devuelve los que no lo estaban.
+    pub async fn request_delivery(
+        &self,
+        hosts: &[String],
+        mut request: DeliveryRequest,
+    ) -> Result<Vec<String>, CommandError> {
+        request.instructions = checked_text(&request.instructions)?;
+        if request.max_total_bytes == 0 || request.max_total_bytes > deliveries::MAX_BYTES {
+            return Err(CommandError::BadLimit);
+        }
+        request.extensions = request
+            .extensions
+            .iter()
+            .map(|e| e.trim().trim_start_matches('.').to_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = chrono::Local::now();
+        let root = self
+            .server
+            .data_dir()
+            .join("entregas")
+            .join(now.format("%Y-%m-%d").to_string())
+            .join(format!("{}_{}", now.format("%H%M%S"), &id[..8]));
+        let mut state = self.state.lock().await;
+        let mut missing = Vec::new();
+        for host in hosts {
+            if !state.agents.contains_key(host) {
+                missing.push(host.clone());
+                continue;
+            }
+            let who = match self.server.participant(host).await? {
+                Some(p) => format!("{}_{}", safe_name(&p.code, 30), safe_name(&p.full_name, 60)),
+                None => "sin_registro".to_owned(),
+            };
+            let collect = Collect {
+                id: id.clone(),
+                request: request.clone(),
+                folder: root.join(format!("{}_{who}", safe_name(host, 30))),
+                files: BTreeMap::new(),
+            };
+            state.send(host, Body::FileCollectRequest(collect.message()));
+            state.collects.insert(host.clone(), collect);
+        }
+        Ok(missing)
+    }
+
+    pub async fn close_delivery(&self, host: &str) {
+        let mut state = self.state.lock().await;
+        if state.collects.remove(host).is_some() {
+            let closed = v1::FileCollectRequest::default();
+            state.send(host, Body::FileCollectRequest(closed));
+        }
+    }
+
     pub async fn files(&self) -> Vec<FileStatus> {
         let state = self.state.lock().await;
         state
@@ -729,6 +891,7 @@ impl Hub {
                 remaining_ms: live.get(host).map(|s| s.remaining_ms(now_ms())),
                 captures,
                 locked: state.locks.contains_key(host),
+                delivered: state.collects.get(host).map(Collect::delivered),
             });
         }
         Ok(out)

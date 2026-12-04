@@ -152,7 +152,7 @@ struct SessionRecord<'a> {
 }
 
 /// Convierte un texto del alumno en un fragmento de ruta seguro.
-fn safe_name(text: &str, max: usize) -> String {
+pub(crate) fn safe_name(text: &str, max: usize) -> String {
     let cleaned: String = text
         .chars()
         .map(|c| {

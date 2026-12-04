@@ -18,7 +18,8 @@
         "height": 640,
         "minWidth": 760,
         "minHeight": 420,
-        "center": true
+        "center": true,
+        "maximized": true
       }
     ],
     "security": {

@@ -1,6 +1,6 @@
 //! Canales QUIC: un stream bidireccional de control y streams unidireccionales de medios,
-//! abiertos por el agente, y un stream unidireccional por archivo, abierto por el
-//! servidor. El TLS lo prepara `aula-seguridad`.
+//! abiertos por el agente. Cada descarga usa un stream unidireccional que abre el
+//! servidor, y cada entrega un stream bidireccional que abre el agente. El TLS lo prepara `aula-seguridad`.
 
 use std::io;
 use std::net::SocketAddr;
@@ -51,7 +51,8 @@ fn transport(incoming_bidi: u8, incoming_uni: u8) -> Arc<TransportConfig> {
 pub fn server_endpoint(tls: rustls::ServerConfig, address: SocketAddr) -> io::Result<Endpoint> {
     let crypto = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    config.transport_config(transport(1, 4));
+    // Bidireccionales: el de control y hasta 4 entregas a la vez.
+    config.transport_config(transport(5, 4));
     Endpoint::server(config, address)
 }
 

@@ -6,6 +6,7 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+pub mod deliveries;
 pub mod evidence;
 pub mod files;
 pub mod keys;

@@ -4,6 +4,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 pub mod framing;
+pub mod names;
 pub mod quic;
 
 /// Tipos generados desde `proto/aula/v1/aula.proto`.

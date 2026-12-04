@@ -21,6 +21,15 @@
     panel: boolean;
     lock: string | null;
     messages: { id: number; text: string }[];
+    collect: { instructions: string; extensions: string[]; maxTotalBytes: number } | null;
+    uploads: {
+      id: string;
+      name: string;
+      size: number;
+      state: "sending" | "done" | "failed";
+      sent: number;
+      detail: string;
+    }[];
   };
 
   let status = $state<Status | null>(null);
@@ -31,7 +40,11 @@
 
   const recording = $derived(status?.remainingMs != null);
   const pending = $derived(
-    (status?.files.some((f) => f.state !== "done") ?? false) || (status?.messages.length ?? 0) > 0,
+    (status?.files.some((f) => f.state !== "done") ?? false) ||
+      (status?.messages.length ?? 0) > 0 ||
+      (status?.collect != null &&
+        (status.uploads.some((u) => u.state === "sending") ||
+          !status.uploads.some((u) => u.state === "done"))),
   );
 
   function megabytes(bytes: number): string {
@@ -49,7 +62,7 @@
     await invoke("dismiss", { messageId });
     await refresh();
     // Sin nada más que leer, la franja vuelve a su tamaño.
-    if (status?.panel && status.messages.length === 0 && status.files.length === 0) {
+    if (status?.panel && status.messages.length === 0 && status.files.length === 0 && !status.collect) {
       await togglePanel();
     }
   }
@@ -113,6 +126,38 @@
           </li>
         {/each}
       </ul>
+    </section>
+  {/if}
+{/snippet}
+
+{#snippet delivery()}
+  {#if status?.collect}
+    <section>
+      <h2>Entrega solicitada</h2>
+      <p class="message">{status.collect.instructions}</p>
+      <small>
+        {status.collect.extensions.length > 0
+          ? `Tipos permitidos: ${status.collect.extensions.join(", ")}. `
+          : ""}
+        Máximo {megabytes(status.collect.maxTotalBytes)} en total.
+      </small>
+      <ul>
+        {#each status.uploads as u (u.id)}
+          <li>
+            <span class="name">{u.name} <small>{megabytes(u.size)}</small></span>
+            {#if u.state === "sending"}
+              <small>Enviando… {Math.floor((u.sent / Math.max(u.size, 1)) * 100)} %</small>
+            {:else if u.state === "done"}
+              <small>✓ Entregado</small>
+            {:else}
+              <small class="error">{u.detail}</small>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+      <button type="button" disabled={!status.connected} onclick={() => invoke("deliver")}>
+        Elegir archivos y entregar
+      </button>
     </section>
   {/if}
 {/snippet}
@@ -196,20 +241,25 @@
       {status.participant ? `${status.participant.code} · ${status.participant.fullName}` : ""}
       {status.connected ? "" : " (sin conexión)"}
     </span>
-    {#if status.files.length > 0 || status.messages.length > 0}
+    {#if status.files.length > 0 || status.messages.length > 0 || status.collect}
       <button
         type="button"
         class="toggle"
         onmousedown={(e) => e.stopPropagation()}
         onclick={togglePanel}
       >
-        {status.files.length > 0 ? `Archivos (${status.files.length})` : "Mensajes"}
+        {status.collect
+          ? "Entrega"
+          : status.files.length > 0
+            ? `Archivos (${status.files.length})`
+            : "Mensajes"}
         {status.panel ? "▲" : "▼"}
       </button>
     {/if}
   </header>
   {#if status.panel}
     {@render messageList()}
+    {@render delivery()}
     {@render fileList()}
   {/if}
 {:else if finished}
@@ -218,6 +268,7 @@
     <p>Ya no se está grabando su pantalla.</p>
     {#if !pending}<p>Esta ventana se cerrará sola.</p>{/if}
     {@render messageList()}
+    {@render delivery()}
     {@render fileList()}
   </main>
 {:else}
@@ -229,6 +280,7 @@
     {/if}
     <p>No se está grabando su pantalla.</p>
     {@render messageList()}
+    {@render delivery()}
     {@render fileList()}
   </main>
 {/if}

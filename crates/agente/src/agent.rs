@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use aula_captura::Capturador;
+use aula_protocolo::names;
 use aula_protocolo::quic::FramedRecv;
 use aula_protocolo::v1::{self, capture_gap::Cause, envelope::Body};
 use tokio::sync::{mpsc, watch};
@@ -16,6 +17,7 @@ use tracing::warn;
 use crate::capture::{self, now_ms, Shot};
 use crate::files::{self, Expected, FileItem, FileState, Update};
 use crate::link::{self, Event, Outbox};
+use crate::upload::{self, Collect, Upload, UploadState};
 
 /// Margen sobre el reloj local para que el aviso del servidor llegue antes (máx. 5 s).
 const DEADLINE_GRACE: Duration = Duration::from_secs(3);
@@ -91,6 +93,10 @@ pub struct Status {
     pub lock: Option<String>,
     /// Mensajes del docente sin leer.
     pub messages: Vec<Message>,
+    /// Entrega abierta por el docente.
+    pub collect: Option<Collect>,
+    /// Lo que el alumno ha enviado a esa entrega.
+    pub uploads: Vec<Upload>,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +112,10 @@ pub enum Command {
     /// El alumno marca un mensaje como leído.
     Dismiss {
         message_id: u64,
+    },
+    /// El alumno entrega los archivos que eligió.
+    Deliver {
+        paths: Vec<PathBuf>,
     },
 }
 
@@ -157,6 +167,11 @@ struct Agent {
     offers: HashMap<String, Expected>,
     progress: mpsc::Sender<(String, Update)>,
     last_message: u64,
+    /// Entrega a la que pertenece la lista de enviados.
+    uploads_of: String,
+    /// Elegidos por el alumno y aún sin aceptar por el servidor.
+    chosen: HashMap<String, PathBuf>,
+    upload_events: mpsc::Sender<upload::Event>,
     /// Desde cuándo no hay conexión.
     lost_at: Option<Instant>,
 }
@@ -317,6 +332,7 @@ impl Agent {
                         .retain(|f| matches!(f.state, FileState::Done { .. }));
                     // Si el bloqueo sigue vigente, llega justo después.
                     st.lock = None;
+                    st.collect = None;
                 });
                 let participant = welcome.participant.map(|p| Participant {
                     code: p.code,
@@ -400,23 +416,151 @@ impl Agent {
                     }
                 });
             }
+            Body::FileCollectRequest(request) => self.on_collect(request),
+            // El servidor acepta un archivo que anunciamos.
+            Body::FileRequest(request) => self.start_upload(&request.file_id),
             Body::FileOffer(offer) => self.on_offer(offer),
-            Body::FileError(error) => self.set_file(
-                &error.file_id,
-                FileState::Failed {
-                    reason: error.reason,
-                },
-            ),
+            Body::FileError(error) => {
+                self.chosen.remove(&error.file_id);
+                self.set_upload(
+                    &error.file_id,
+                    UploadState::Failed {
+                        reason: error.reason.clone(),
+                    },
+                );
+                let reason = error.reason;
+                self.set_file(&error.file_id, FileState::Failed { reason });
+            }
             _ => {}
         }
     }
 
+    fn on_collect(&mut self, request: v1::FileCollectRequest) {
+        // Sin identificador: el docente cerró la entrega.
+        if request.collect_id.is_empty() {
+            self.chosen.clear();
+            self.status.send_modify(|st| {
+                st.collect = None;
+                st.uploads.clear();
+            });
+            return;
+        }
+        let new = self.uploads_of != request.collect_id;
+        if new {
+            self.uploads_of.clone_from(&request.collect_id);
+            self.chosen.clear();
+        }
+        let collect = Collect {
+            id: request.collect_id,
+            instructions: clipped(&request.instructions),
+            extensions: request.allowed_extensions,
+            max_total_bytes: request.max_total_bytes,
+        };
+        self.status.send_modify(|st| {
+            st.collect = Some(collect);
+            if new {
+                st.uploads.clear();
+            }
+        });
+    }
+
+    fn set_upload(&mut self, id: &str, state: UploadState) {
+        self.status.send_modify(|st| {
+            if let Some(upload) = st.uploads.iter_mut().find(|u| u.id == id) {
+                if upload.state != UploadState::Done {
+                    upload.state = state;
+                }
+            }
+        });
+    }
+
+    fn deliver(&mut self, paths: Vec<PathBuf>) {
+        if self.status.borrow().collect.is_none() {
+            return;
+        }
+        for path in paths {
+            let id = uuid::Uuid::new_v4().to_string();
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let size = std::fs::metadata(&path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|m| m.len());
+            let state = match size {
+                Some(_) if names::safe_name(&name).is_some() => UploadState::Sending { sent: 0 },
+                _ => UploadState::Failed {
+                    reason: "Ese archivo no se puede enviar".to_owned(),
+                },
+            };
+            if let (UploadState::Sending { .. }, Some(size)) = (&state, size) {
+                self.chosen.insert(id.clone(), path.clone());
+                upload::prepare(id.clone(), path, size, self.upload_events.clone());
+            }
+            let upload = Upload {
+                id,
+                name,
+                size: size.unwrap_or(0),
+                state,
+            };
+            self.status.send_modify(|st| st.uploads.push(upload));
+        }
+    }
+
+    fn item(&self, id: &str) -> Option<(String, u64)> {
+        self.status
+            .borrow()
+            .uploads
+            .iter()
+            .find(|u| u.id == id && matches!(u.state, UploadState::Sending { .. }))
+            .map(|u| (u.name.clone(), u.size))
+    }
+
+    fn start_upload(&mut self, id: &str) {
+        let (Some((_, size)), Some(outbox)) = (self.item(id), &self.outbox) else {
+            return;
+        };
+        let connection = outbox.connection.clone();
+        let Some(path) = self.chosen.remove(id) else {
+            return;
+        };
+        let events = self.upload_events.clone();
+        tokio::spawn(upload::send(connection, id.to_owned(), path, size, events));
+    }
+
+    fn on_upload(&mut self, event: upload::Event) {
+        match event {
+            upload::Event::Ready { id, sha256 } => {
+                let Some((name, size)) = self.item(&id) else {
+                    return;
+                };
+                let offer = v1::FileOffer {
+                    file_id: id.clone(),
+                    name,
+                    size,
+                    sha256,
+                };
+                if !self.control(Body::FileOffer(offer)) {
+                    let reason = "Sin conexión con el servidor".to_owned();
+                    self.set_upload(&id, UploadState::Failed { reason });
+                }
+            }
+            upload::Event::Sent { id, sent } => self.set_upload(&id, UploadState::Sending { sent }),
+            upload::Event::Done { id } => self.set_upload(&id, UploadState::Done),
+            upload::Event::Failed { id, reason } => {
+                self.set_upload(&id, UploadState::Failed { reason });
+            }
+        }
+    }
+
     fn on_offer(&mut self, offer: v1::FileOffer) {
-        let Some(name) = files::safe_name(&offer.name).map(str::to_owned) else {
+        let Some(name) = names::safe_name(&offer.name).map(str::to_owned) else {
             warn!("archivo con nombre no admitido: {:?}", offer.name);
             return;
         };
-        if !files::valid_id(&offer.file_id) {
+        if !names::valid_id(&offer.file_id) {
             return;
         }
         let expected = Expected {
@@ -510,6 +654,7 @@ impl Agent {
         let (code, full_name) = match command {
             Command::Submit { code, full_name } => (code, full_name),
             Command::Download { file_id } => return self.download(file_id),
+            Command::Deliver { paths } => return self.deliver(paths),
             Command::Dismiss { message_id } => {
                 self.status
                     .send_modify(|st| st.messages.retain(|m| m.id != message_id));
@@ -551,6 +696,12 @@ impl Agent {
                 self.lost_at.get_or_insert_with(Instant::now);
                 self.status.send_modify(|st| {
                     st.connected = false;
+                    for upload in &mut st.uploads {
+                        if matches!(upload.state, UploadState::Sending { .. }) {
+                            let reason = "Se interrumpió. Vuelva a entregarlo.".to_owned();
+                            upload.state = UploadState::Failed { reason };
+                        }
+                    }
                     for file in &mut st.files {
                         if matches!(file.state, FileState::Downloading { .. }) {
                             file.state = interrupted();
@@ -577,6 +728,7 @@ pub async fn run(
     let (events_tx, mut events) = mpsc::channel(16);
     let link = tokio::spawn(link::maintain(tls, settings.server, events_tx));
     let (progress, mut downloads) = mpsc::channel(32);
+    let (upload_events, mut uploads) = mpsc::channel(32);
     let mut agent = Agent {
         settings,
         status,
@@ -589,6 +741,9 @@ pub async fn run(
         offers: HashMap::new(),
         progress,
         last_message: 0,
+        uploads_of: String::new(),
+        chosen: HashMap::new(),
+        upload_events,
         lost_at: None,
     };
     let mut housekeeping = tokio::time::interval(HOUSEKEEPING);
@@ -602,6 +757,7 @@ pub async fn run(
             },
             Some(event) = events.recv() => agent.on_link(event),
             Some((id, update)) = downloads.recv() => agent.on_progress(&id, update),
+            Some(event) = uploads.recv() => agent.on_upload(event),
             Some(shot) = shots.recv() => agent.on_shot(shot),
             () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
                 if let Some(s) = agent.session.as_mut() {

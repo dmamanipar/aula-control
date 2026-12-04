@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use aula_protocolo::names::publish;
 use aula_protocolo::quic::FramedRecv;
 use aula_protocolo::v1::envelope::Body;
 use sha2::{Digest, Sha256};
@@ -50,31 +51,6 @@ pub(crate) enum Update {
     Rejected(String),
 }
 
-pub(crate) fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-/// Nombre que se puede crear tal cual en cualquier sistema, o `None`.
-pub(crate) fn safe_name(name: &str) -> Option<&str> {
-    const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
-    let forbidden = |c: char| c.is_control() || "\\/:*?\"<>|".contains(c);
-    // Se rechaza también el punto inicial: así no choca con los `.part`.
-    if name.is_empty()
-        || name.len() > 200
-        || name.chars().any(forbidden)
-        || name.starts_with(['.', ' '])
-        || name.ends_with(['.', ' '])
-    {
-        return None;
-    }
-    let stem = name.split('.').next().unwrap_or(name).trim_end();
-    let stem = stem.to_ascii_uppercase();
-    let numbered = stem.len() == 4
-        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.ends_with(|c: char| c.is_ascii_digit());
-    (!RESERVED.contains(&stem.as_str()) && !numbered).then_some(name)
-}
-
 pub(crate) fn part_path(folder: &Path, id: &str) -> PathBuf {
     folder.join(format!(".{id}.part"))
 }
@@ -90,31 +66,6 @@ pub(crate) fn resume_offset(folder: &Path, id: &str, size: u64) -> u64 {
         }
         Err(_) => 0,
     }
-}
-
-/// Mueve el `.part` a un nombre libre: `informe.pdf`, `informe (2).pdf`...
-fn publish(part: &Path, folder: &Path, name: &str) -> io::Result<PathBuf> {
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, extension)) => (stem, format!(".{extension}")),
-        None => (name, String::new()),
-    };
-    for n in 1..1_000 {
-        let target = if n == 1 {
-            folder.join(name)
-        } else {
-            folder.join(format!("{stem} ({n}){extension}"))
-        };
-        // Reservar el nombre evita pisar un archivo creado entre medias.
-        match std::fs::File::create_new(&target) {
-            Ok(_) => {
-                std::fs::rename(part, &target)?;
-                return Ok(target);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::other("demasiados archivos con el mismo nombre"))
 }
 
 fn digest(path: &Path) -> io::Result<String> {
@@ -235,40 +186,4 @@ pub(crate) async fn receive(
     };
     let update = write(&mut recv, &folder, &id, expected, message.body, &progress).await;
     let _ = progress.send((id, update)).await;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_from_the_network_cannot_escape_the_folder() {
-        for bad in [
-            "", ".", "..", "../x", "..\\x", "a/b", "C:x", "x:flujo", "nul", "CON.txt", "com1.log",
-            "fin.", "fin ", ".oculto", "a\nb",
-        ] {
-            assert_eq!(safe_name(bad), None, "{bad:?}");
-        }
-        for good in ["Práctica 3.pdf", "datos.tar.gz", "console.txt", "LEEME"] {
-            assert_eq!(safe_name(good), Some(good));
-        }
-        assert!(valid_id("3f2a-9b"));
-        assert!(!valid_id("../x"));
-        assert!(!valid_id(""));
-    }
-
-    #[test]
-    fn existing_files_are_never_overwritten() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.txt"), "viejo").unwrap();
-        let part = part_path(dir.path(), "1");
-        std::fs::write(&part, "nuevo").unwrap();
-        let target = publish(&part, dir.path(), "a.txt").unwrap();
-        assert_eq!(target, dir.path().join("a (2).txt"));
-        assert_eq!(std::fs::read_to_string(target).unwrap(), "nuevo");
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
-            "viejo"
-        );
-    }
 }

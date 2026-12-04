@@ -11,6 +11,7 @@
     remainingMs: number | null;
     captures: number | null;
     locked: boolean;
+    delivered: number | null;
   };
   type Outcome = { host: string; error: string | null };
   type SentFile = {
@@ -31,6 +32,9 @@
   let interval = $state(10);
   let extra = $state(10);
   let message = $state("");
+  let instructions = $state("Entreguen su trabajo.");
+  let extensions = $state("");
+  let maxMegabytes = $state(100);
   let lockText = $state("Atiendan al docente.");
   let notice = $state("");
   let problems = $state<string[]>([]);
@@ -157,6 +161,32 @@
     if (problems.length === 0) message = "";
   }
 
+  async function requestDelivery(event: SubmitEvent) {
+    event.preventDefault();
+    await order(
+      "request_delivery",
+      { instructions, extensions, maxMegabytes },
+      "Entrega pedida",
+      targets.filter((h) => h.connected),
+    );
+  }
+
+  const closeDelivery = () =>
+    order(
+      "close_delivery",
+      {},
+      "Entrega cerrada",
+      targets.filter((h) => h.delivered != null),
+    );
+
+  async function openDeliveries() {
+    try {
+      await invoke("open_deliveries");
+    } catch (e) {
+      notice = String(e);
+    }
+  }
+
   function megabytes(bytes: number): string {
     return bytes < 1024 * 1024
       ? `${Math.ceil(bytes / 1024)} KB`
@@ -255,6 +285,27 @@
       />
       <button type="submit" disabled={busy}>Enviar a {scope}</button>
     </form>
+    <form class="card" onsubmit={requestDelivery}>
+      <h2>7. Entregas</h2>
+      <input class="text" aria-label="Indicaciones" maxlength="500" required bind:value={instructions} />
+      <input
+        class="text"
+        aria-label="Tipos permitidos"
+        placeholder="Tipos: pdf, docx (vacío = todos)"
+        bind:value={extensions}
+      />
+      <label>Máx. MB por alumno <input type="number" min="1" max="2048" bind:value={maxMegabytes} /></label>
+      <button type="submit" disabled={busy}>Pedir entrega a {scope}</button>
+      <button
+        type="button"
+        class="plain"
+        disabled={busy || !hosts.some((h) => h.delivered != null)}
+        onclick={closeDelivery}
+      >
+        Cerrar entrega
+      </button>
+      <button type="button" class="plain" onclick={openDeliveries}>Abrir entregas</button>
+    </form>
   </section>
 
   {#if notice}
@@ -281,6 +332,7 @@
         <th>Estado</th>
         <th>Tiempo</th>
         <th>Capturas</th>
+        <th>Entregas</th>
       </tr>
     </thead>
     <tbody>
@@ -298,9 +350,10 @@
           </td>
           <td class="number">{h.remainingMs != null ? clock(h.remainingMs) : "—"}</td>
           <td class="number">{h.captures ?? "—"}</td>
+          <td class="number">{h.delivered ?? "—"}</td>
         </tr>
       {:else}
-        <tr><td colspan="7" class="empty">Esperando a que se conecten los equipos…</td></tr>
+        <tr><td colspan="8" class="empty">Esperando a que se conecten los equipos…</td></tr>
       {/each}
     </tbody>
   </table>
