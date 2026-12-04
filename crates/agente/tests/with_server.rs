@@ -585,3 +585,34 @@ async fn the_student_sees_why_the_server_could_not_keep_a_delivery() {
         "{state:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_screen_is_shown_only_while_watched_and_after_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::create(&dir.path().join("pki")).unwrap();
+    let running = start_server(&ca, dir.path(), "127.0.0.1:0".parse().unwrap()).await;
+    let address = running.endpoint.local_addr().unwrap();
+    let mut student = start_agent(&ca, address, 0..0);
+    student.until("conexión", |s| s.connected).await;
+    assert!(!student.status.borrow().watched);
+
+    assert_eq!(running.hub.view("pc-01", 320).await.unwrap(), None);
+    student.until("aviso", |s| s.watched).await;
+    let mut image = None;
+    for _ in 0..50 {
+        image = running.hub.view("pc-01", 320).await.unwrap();
+        if image.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let image = image.expect("no llegó la miniatura");
+    assert_eq!((image.width, image.height), (8, 8));
+    assert!(image.jpeg.starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert!(student.status.borrow().recording.is_none());
+
+    // Al dejar de pedir, el aviso se retira solo.
+    student.until("fin de la vista", |s| !s.watched).await;
+    assert!(!dir.path().join("grabaciones").join("pc-01").exists());
+    assert!(running.hub.view("pc-09", 320).await.is_err());
+}

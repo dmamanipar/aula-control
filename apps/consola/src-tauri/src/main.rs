@@ -20,6 +20,7 @@ use aula_servidor::files::Delivery;
 use aula_servidor::net::{CommandError, Hub};
 use aula_servidor::sessions::SessionParams;
 use aula_servidor::Server;
+use base64::Engine as _;
 use serde::Serialize;
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
@@ -242,6 +243,39 @@ async fn send_message(
     Ok(out)
 }
 
+/// Miniatura lista para mostrar.
+#[derive(Serialize)]
+struct Tile {
+    host: String,
+    image: Option<String>,
+}
+
+/// Cada llamada pide una imagen nueva: se repite mientras el docente mira.
+#[tauri::command]
+async fn view(
+    shared: tauri::State<'_, Shared>,
+    hosts: Vec<String>,
+    max_width: u32,
+) -> Result<Vec<Tile>, String> {
+    let app = running(&shared)?;
+    let mut out = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        // Un equipo que se acaba de desconectar queda sin imagen.
+        let image = app
+            .hub
+            .view(&host, max_width)
+            .await
+            .ok()
+            .flatten()
+            .map(|t| {
+                let data = base64::engine::general_purpose::STANDARD.encode(t.jpeg);
+                format!("data:image/jpeg;base64,{data}")
+            });
+        out.push(Tile { host, image });
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 async fn request_delivery(
     shared: tauri::State<'_, Shared>,
@@ -428,6 +462,7 @@ fn main() {
             stop_sessions,
             send_file,
             set_lock,
+            view,
             request_delivery,
             close_delivery,
             open_deliveries,

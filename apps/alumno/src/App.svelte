@@ -30,6 +30,7 @@
       sent: number;
       detail: string;
     }[];
+    watched: boolean;
   };
 
   let status = $state<Status | null>(null);
@@ -201,6 +202,7 @@
   <main class="locked">
     <h1>Pantalla bloqueada</h1>
     <p class="message">{status.lock}</p>
+    {#if status.watched}<p class="live">● El docente está viendo su pantalla</p>{/if}
     {#if recording}<p class="live">● Su pantalla se está grabando</p>{/if}
     {#if !status.connected}<p>Sin conexión. Se desbloqueará sola en unos minutos.</p>{/if}
     {@render messageList()}
@@ -212,6 +214,7 @@
       <h1>Identificación del participante</h1>
       <p>El docente solicita sus datos para continuar.</p>
       {#if recording}<p class="live">● Su pantalla se está grabando</p>{/if}
+      {#if status.watched}<p class="live">● El docente está viendo su pantalla</p>{/if}
       <label>
         Código universitario
         <input bind:value={code} use:focus maxlength="40" required autocomplete="off" />
@@ -227,16 +230,21 @@
       {#if !status.connected}<p class="error">Sin conexión. Reintentando…</p>{/if}
     </form>
   </main>
-{:else if status.remainingMs != null}
+{:else if status.remainingMs != null || status.watched}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header
-    class:ending={status.remainingMs < 5 * 60_000}
+    class:ending={status.remainingMs != null && status.remainingMs < 5 * 60_000}
     onmousedown={startDrag}
     title="Arrastre para mover"
   >
     <span class="grip" aria-hidden="true">⠿</span>
-    <strong>● GRABANDO</strong>
-    <span class="time">{clock(status.remainingMs)}</span>
+    {#if status.remainingMs != null}
+      <strong>● GRABANDO</strong>
+      <span class="time">{clock(status.remainingMs)}</span>
+      {#if status.watched}<strong title="El docente está viendo su pantalla">● EN VIVO</strong>{/if}
+    {:else}
+      <strong>● EL DOCENTE ESTÁ VIENDO SU PANTALLA</strong>
+    {/if}
     <span class="who">
       {status.participant ? `${status.participant.code} · ${status.participant.fullName}` : ""}
       {status.connected ? "" : " (sin conexión)"}

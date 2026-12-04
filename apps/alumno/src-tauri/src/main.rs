@@ -1,7 +1,8 @@
 //! Ventana del alumno. Dueño: `consola-ui`.
 //!
 //! La ventana cambia según lo que ordene el servidor: espera, formulario o bloqueo a
-//! pantalla completa, o barra de grabación (que se despliega para mostrar archivos y mensajes). Al terminar una sesión se oculta sola; el agente sigue
+//! pantalla completa, o franja de aviso (grabación o docente mirando) que se despliega para
+//! mostrar archivos y mensajes. Al terminar una sesión se oculta sola; el agente sigue
 //! conectado y la vuelve a mostrar cuando el docente pida algo. Esto se decide aquí y no en la parte web.
 //!
 //! Límite: un alumno puede terminar el proceso desde el administrador de tareas.
@@ -70,6 +71,7 @@ struct View {
     messages: Vec<MessageView>,
     collect: Option<CollectView>,
     uploads: Vec<UploadView>,
+    watched: bool,
 }
 
 #[derive(Serialize)]
@@ -142,6 +144,7 @@ fn get_status(shared: tauri::State<'_, Shared>) -> View {
         })
         .collect();
     View {
+        watched: status.watched,
         uploads,
         collect: status.collect.map(|c| CollectView {
             instructions: c.instructions,
@@ -333,6 +336,15 @@ enum Mode {
     Form,
     Locked,
     Recording,
+    /// Sin grabar, pero el docente está mirando.
+    Watched,
+}
+
+impl Mode {
+    /// Franja pequeña que no se puede ocultar mientras dure.
+    fn is_bar(self) -> bool {
+        matches!(self, Mode::Recording | Mode::Watched)
+    }
 }
 
 fn mode_of(status: &Status) -> Mode {
@@ -342,6 +354,8 @@ fn mode_of(status: &Status) -> Mode {
         Mode::Form
     } else if status.recording.is_some() {
         Mode::Recording
+    } else if status.watched {
+        Mode::Watched
     } else {
         Mode::Idle
     }
@@ -353,8 +367,8 @@ fn size_of(mode: Mode, files: bool, panel: bool) -> LogicalSize<f64> {
         Mode::Idle if files => LogicalSize::new(480.0, 460.0),
         Mode::Idle => LogicalSize::new(440.0, 240.0),
         Mode::Form | Mode::Locked => LogicalSize::new(640.0, 520.0),
-        Mode::Recording if panel => LogicalSize::new(620.0, 420.0),
-        Mode::Recording => LogicalSize::new(620.0, 56.0),
+        Mode::Recording | Mode::Watched if panel => LogicalSize::new(620.0, 420.0),
+        Mode::Recording | Mode::Watched => LogicalSize::new(620.0, 56.0),
     }
 }
 
@@ -366,8 +380,8 @@ fn apply(
 ) -> tauri::Result<()> {
     let locked = !test_mode();
     window.set_fullscreen(false)?;
-    window.set_decorations(mode != Mode::Recording)?;
-    window.set_resizable(mode != Mode::Recording)?;
+    window.set_decorations(!mode.is_bar())?;
+    window.set_resizable(!mode.is_bar())?;
     window.set_closable(mode == Mode::Idle || !locked)?;
     window.set_minimizable(mode == Mode::Idle || !locked)?;
     window.set_always_on_top(mode != Mode::Idle && locked)?;
@@ -383,7 +397,7 @@ fn apply(
             window.set_fullscreen(locked)?;
             window.set_focus()?;
         }
-        Mode::Recording => {
+        Mode::Recording | Mode::Watched => {
             window.unminimize()?;
             window.set_size(size_of(mode, files, false))?;
             if let Some((x, y)) = chosen {
@@ -460,7 +474,7 @@ async fn supervise(window: WebviewWindow, status: watch::Receiver<Status>) {
         offered = count;
         let panel = &window.state::<Shared>().inner().panel;
         let result = if wanted == current {
-            let recovered = if current == Mode::Recording && !expanded {
+            let recovered = if current.is_bar() && !expanded {
                 recover_bar(&window, &mut previous).map(|()| {
                     chosen = previous.map(|bar| (bar.x, bar.y));
                 })
@@ -469,25 +483,39 @@ async fn supervise(window: WebviewWindow, status: watch::Receiver<Status>) {
             };
             recovered.and_then(|()| insist(&window, current))
         } else {
-            if wanted == Mode::Locked {
-                was_hidden = !window.is_visible().unwrap_or(true);
+            if matches!(wanted, Mode::Locked | Mode::Watched) {
+                // Al volver a la espera, ocultar si antes ya no se veía o iba a ocultarse.
+                was_hidden = current == Mode::Recording
+                    || hide_at.is_some()
+                    || !window.is_visible().unwrap_or(true);
             }
             let finished = wanted == Mode::Idle
-                && (current == Mode::Recording || (current == Mode::Locked && was_hidden));
-            hide_at = finished.then(|| tokio::time::Instant::now() + FAREWELL);
+                && (current == Mode::Recording
+                    || (matches!(current, Mode::Locked | Mode::Watched) && was_hidden));
+            // Tras mirar no hay nada que avisar: se oculta enseguida.
+            let farewell = if current == Mode::Watched {
+                Duration::ZERO
+            } else {
+                FAREWELL
+            };
+            hide_at = finished.then(|| tokio::time::Instant::now() + farewell);
+            let previous_mode = current;
             current = wanted;
             previous = None;
-            panel.store(false, Ordering::Relaxed);
+            // Entre dos franjas la lista desplegada se conserva.
+            if !(current.is_bar() && previous_mode.is_bar()) {
+                panel.store(false, Ordering::Relaxed);
+            }
             expanded = false;
             apply(&window, wanted, chosen, count > 0)
         };
         // Desplegar o recoger la lista bajo la franja, y avisar de archivos nuevos.
         let result = result.and_then(|()| {
             // Un mensaje nuevo se muestra sin que el alumno tenga que buscarlo.
-            if message && current == Mode::Recording {
+            if message && current.is_bar() {
                 panel.store(true, Ordering::Relaxed);
             }
-            let open = current == Mode::Recording && panel.load(Ordering::Relaxed);
+            let open = current.is_bar() && panel.load(Ordering::Relaxed);
             if open != expanded {
                 expanded = open;
                 previous = None;

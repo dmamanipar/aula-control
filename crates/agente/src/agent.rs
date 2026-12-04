@@ -14,7 +14,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tracing::warn;
 
-use crate::capture::{self, now_ms, Shot};
+use crate::capture::{self, now_ms, Shot, Taken};
 use crate::files::{self, Expected, FileItem, FileState, Update};
 use crate::link::{self, Event, Outbox};
 use crate::upload::{self, Collect, Upload, UploadState};
@@ -25,6 +25,8 @@ const RESEND_AFTER: Duration = Duration::from_secs(30);
 const HOUSEKEEPING: Duration = Duration::from_millis(250);
 /// Mensajes sin leer que se conservan, y longitud máxima que se muestra.
 const MAX_MESSAGES: usize = 20;
+/// Sin nuevas peticiones durante este tiempo, se da por cerrada la vista del docente.
+const WATCH_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_TEXT_CHARS: usize = 500;
 
 #[derive(Debug, Clone)]
@@ -97,6 +99,8 @@ pub struct Status {
     pub collect: Option<Collect>,
     /// Lo que el alumno ha enviado a esa entrega.
     pub uploads: Vec<Upload>,
+    /// El docente está viendo la pantalla: **debe** indicarse, se grabe o no.
+    pub watched: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +171,9 @@ struct Agent {
     offers: HashMap<String, Expected>,
     progress: mpsc::Sender<(String, Update)>,
     last_message: u64,
+    watched_until: Option<Instant>,
+    /// Miniatura pedida y aún sin tomar.
+    wanted_width: Option<u32>,
     /// Entrega a la que pertenece la lista de enviados.
     uploads_of: String,
     /// Elegidos por el alumno y aún sin aceptar por el servidor.
@@ -252,7 +259,12 @@ impl Agent {
                 None => true,
                 Some(sent) => !only_stale || now.duration_since(sent) >= RESEND_AFTER,
             };
-            if due && outbox.media.send(item.capture.clone()).is_ok() {
+            if due
+                && outbox
+                    .media
+                    .send(Body::Capture(item.capture.clone()))
+                    .is_ok()
+            {
                 item.sent = Some(now);
             }
         }
@@ -416,6 +428,7 @@ impl Agent {
                     }
                 });
             }
+            Body::ThumbnailRequest(request) => self.on_view(request.max_width),
             Body::FileCollectRequest(request) => self.on_collect(request),
             // El servidor acepta un archivo que anunciamos.
             Body::FileRequest(request) => self.start_upload(&request.file_id),
@@ -433,6 +446,36 @@ impl Agent {
             }
             _ => {}
         }
+    }
+
+    fn on_view(&mut self, max_width: u32) {
+        let already = self.watched_until.is_some();
+        self.watched_until = Some(Instant::now() + WATCH_TIMEOUT);
+        if already {
+            self.wanted_width = Some(max_width.clamp(64, 1920));
+        } else {
+            // Primero se avisa al alumno; la imagen sale en la siguiente petición.
+            self.status.send_modify(|st| st.watched = true);
+        }
+    }
+
+    fn stop_watching(&mut self) {
+        self.watched_until = None;
+        self.wanted_width = None;
+        self.status
+            .send_if_modified(|st| std::mem::take(&mut st.watched));
+    }
+
+    fn on_thumbnail(&self, image: Option<capture::Image>) {
+        let (Some(image), Some(outbox), Some(_)) = (image, &self.outbox, self.watched_until) else {
+            return;
+        };
+        let _ = outbox.media.send(Body::Thumbnail(v1::Thumbnail {
+            width: image.width,
+            height: image.height,
+            format: v1::ImageFormat::Jpeg.into(),
+            data: image.jpeg,
+        }));
     }
 
     fn on_collect(&mut self, request: v1::FileCollectRequest) {
@@ -700,6 +743,7 @@ impl Agent {
             }
             Event::Disconnected => {
                 self.outbox = None;
+                self.stop_watching();
                 // Cada reintento fallido vuelve a avisar: cuenta desde el primero.
                 self.lost_at.get_or_insert_with(Instant::now);
                 self.status.send_modify(|st| {
@@ -749,6 +793,8 @@ pub async fn run(
         offers: HashMap::new(),
         progress,
         last_message: 0,
+        watched_until: None,
+        wanted_width: None,
         uploads_of: String::new(),
         chosen: HashMap::new(),
         upload_events,
@@ -757,6 +803,12 @@ pub async fn run(
     let mut housekeeping = tokio::time::interval(HOUSEKEEPING);
 
     loop {
+        // Solo con el hilo libre, para no retrasar las evidencias.
+        if requests.capacity() == requests.max_capacity() {
+            if let Some(max_width) = agent.wanted_width.take() {
+                let _ = requests.try_send(capture::Request::Thumbnail { max_width });
+            }
+        }
         let next = agent.session.as_ref().map(|s| s.next_capture);
         tokio::select! {
             command = commands.recv() => match command {
@@ -766,12 +818,15 @@ pub async fn run(
             Some(event) = events.recv() => agent.on_link(event),
             Some((id, update)) = downloads.recv() => agent.on_progress(&id, update),
             Some(event) = uploads.recv() => agent.on_upload(event),
-            Some(shot) = shots.recv() => agent.on_shot(shot),
+            Some(taken) = shots.recv() => match taken {
+                Taken::Evidence(shot) => agent.on_shot(shot),
+                Taken::Thumbnail(image) => agent.on_thumbnail(image),
+            },
             () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
                 if let Some(s) = agent.session.as_mut() {
                     s.next_capture += s.interval;
                     // Si hay una captura en curso, esta se salta.
-                    let _ = requests.try_send(capture::Request {
+                    let _ = requests.try_send(capture::Request::Evidence {
                         session_id: s.id.clone(),
                         quality: s.quality,
                     });
@@ -787,6 +842,9 @@ pub async fn run(
                     agent.stop_recording();
                 }
                 agent.send_pending(true);
+                if agent.watched_until.is_some_and(|at| Instant::now() >= at) {
+                    agent.stop_watching();
+                }
                 let abandoned = agent
                     .lost_at
                     .is_some_and(|at| at.elapsed() >= agent.settings.lock_grace);

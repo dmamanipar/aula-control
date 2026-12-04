@@ -14,9 +14,16 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 #[derive(Debug)]
-pub(crate) struct Request {
-    pub session_id: String,
-    pub quality: u8,
+pub(crate) enum Request {
+    Evidence { session_id: String, quality: u8 },
+    Thumbnail { max_width: u32 },
+}
+
+#[derive(Debug)]
+pub(crate) enum Taken {
+    Evidence(Shot),
+    /// Una miniatura que falla se omite: la siguiente llega enseguida.
+    Thumbnail(Option<Image>),
 }
 
 #[derive(Debug)]
@@ -52,23 +59,43 @@ fn take(capturer: &mut dyn Capturador, quality: u8) -> Result<Image, (Cause, Str
     })
 }
 
+const THUMBNAIL_QUALITY: u8 = 60;
+
+fn shrink(capturer: &mut dyn Capturador, max_width: u32) -> Option<Image> {
+    let frame = capturer.capturar().ok()?;
+    let (jpeg, width, height) = aula_video::thumbnail(&frame, max_width, THUMBNAIL_QUALITY).ok()?;
+    Some(Image {
+        jpeg,
+        width,
+        height,
+    })
+}
+
 /// Lanza el hilo. Termina cuando se cierra cualquiera de los dos canales.
 pub(crate) fn spawn(
     mut capturer: Box<dyn Capturador>,
-) -> std::io::Result<(mpsc::Sender<Request>, mpsc::Receiver<Shot>)> {
-    let (requests, mut incoming) = mpsc::channel::<Request>(1);
-    let (outgoing, shots) = mpsc::channel(1);
+) -> std::io::Result<(mpsc::Sender<Request>, mpsc::Receiver<Taken>)> {
+    // Dos plazas: una evidencia puede esperar detrás de una miniatura sin perderse.
+    let (requests, mut incoming) = mpsc::channel::<Request>(2);
+    let (outgoing, shots) = mpsc::channel(2);
     std::thread::Builder::new()
         .name("captura".to_owned())
         .spawn(move || {
             while let Some(request) = incoming.blocking_recv() {
-                let taken_at_ms = now_ms();
-                let shot = Shot {
-                    session_id: request.session_id,
-                    taken_at_ms,
-                    result: take(capturer.as_mut(), request.quality),
+                let taken = match request {
+                    Request::Evidence {
+                        session_id,
+                        quality,
+                    } => Taken::Evidence(Shot {
+                        taken_at_ms: now_ms(),
+                        session_id,
+                        result: take(capturer.as_mut(), quality),
+                    }),
+                    Request::Thumbnail { max_width } => {
+                        Taken::Thumbnail(shrink(capturer.as_mut(), max_width))
+                    }
                 };
-                if outgoing.blocking_send(shot).is_err() {
+                if outgoing.blocking_send(taken).is_err() {
                     break;
                 }
             }

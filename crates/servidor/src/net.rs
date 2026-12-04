@@ -32,6 +32,8 @@ const CLOCK_PERIOD: Duration = Duration::from_millis(200);
 const RESYNC_PERIOD: Duration = Duration::from_secs(20);
 const OUTBOX: usize = 64;
 const FILE_BLOCK: usize = 256 * 1024;
+/// Antigüedad máxima de una petición o de una miniatura para darlas por vigentes.
+const VIEW_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longitud máxima de un mensaje o del texto de bloqueo.
 pub const MAX_TEXT_CHARS: usize = 500;
 
@@ -73,6 +75,20 @@ pub struct HostStatus {
     pub delivered: Option<usize>,
 }
 
+/// Imagen reciente de la pantalla de un equipo. No se guarda en disco.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thumbnail {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug)]
+struct View {
+    asked: Instant,
+    latest: Option<(Instant, Thumbnail)>,
+}
+
 #[derive(Debug)]
 struct Agent {
     generation: u64,
@@ -105,6 +121,8 @@ struct State {
     locks: HashMap<String, String>,
     /// Entrega abierta de cada equipo.
     collects: HashMap<String, Collect>,
+    /// Equipos que el docente está mirando.
+    views: HashMap<String, View>,
 }
 
 impl State {
@@ -609,9 +627,29 @@ impl Hub {
         }
     }
 
-    async fn store(&self, host: &str, message: Envelope) {
-        let Some(Body::Capture(capture)) = message.body else {
+    /// Solo se conserva lo que se pidió hace poco.
+    async fn keep_thumbnail(&self, host: &str, image: v1::Thumbnail) {
+        if image.format() != v1::ImageFormat::Jpeg {
             return;
+        }
+        let mut state = self.state.lock().await;
+        if let Some(view) = state.views.get_mut(host) {
+            if view.asked.elapsed() < VIEW_TIMEOUT {
+                let thumbnail = Thumbnail {
+                    jpeg: image.data,
+                    width: image.width,
+                    height: image.height,
+                };
+                view.latest = Some((Instant::now(), thumbnail));
+            }
+        }
+    }
+
+    async fn store(&self, host: &str, message: Envelope) {
+        let capture = match message.body {
+            Some(Body::Capture(capture)) => capture,
+            Some(Body::Thumbnail(image)) => return self.keep_thumbnail(host, image).await,
+            _ => return,
         };
         if capture.format() != v1::ImageFormat::Jpeg {
             warn!(%host, "captura que no es JPEG");
@@ -851,6 +889,43 @@ impl Hub {
             let closed = v1::FileCollectRequest::default();
             state.send(host, Body::FileCollectRequest(closed));
         }
+    }
+
+    /// Pide una imagen nueva y devuelve la última recibida, si es reciente.
+    /// El docente lo llama repetidamente mientras mira; al dejar de hacerlo, el
+    /// equipo retira el aviso.
+    pub async fn view(
+        &self,
+        host: &str,
+        max_width: u32,
+    ) -> Result<Option<Thumbnail>, CommandError> {
+        let mut state = self.state.lock().await;
+        if !state.agents.contains_key(host) {
+            return Err(CommandError::NotConnected(host.to_owned()));
+        }
+        let now = Instant::now();
+        let view = state.views.entry(host.to_owned()).or_insert_with(|| {
+            info!(%host, "el docente empieza a ver la pantalla");
+            View {
+                asked: now,
+                latest: None,
+            }
+        });
+        if view.asked.elapsed() >= VIEW_TIMEOUT {
+            info!(%host, "el docente vuelve a ver la pantalla");
+            view.latest = None;
+        }
+        view.asked = now;
+        let latest = view
+            .latest
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < VIEW_TIMEOUT)
+            .map(|(_, thumbnail)| thumbnail.clone());
+        state.send(
+            host,
+            Body::ThumbnailRequest(v1::ThumbnailRequest { max_width }),
+        );
+        Ok(latest)
     }
 
     pub async fn files(&self) -> Vec<FileStatus> {

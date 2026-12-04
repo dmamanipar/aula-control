@@ -16,6 +16,7 @@ aula-protocolo = { path = "../../../crates/protocolo" }
 aula-seguridad = { path = "../../../crates/seguridad" }
 aula-servidor = { path = "../../../crates/servidor" }
 tauri-plugin-dialog = "2"
+base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 tauri = { version = "2", features = [] }
 

@@ -22,7 +22,8 @@ pub(crate) struct Outbox {
     /// Para abrir los streams de las entregas.
     pub connection: Connection,
     pub control: mpsc::UnboundedSender<Body>,
-    pub media: mpsc::UnboundedSender<v1::Capture>,
+    /// Capturas y miniaturas.
+    pub media: mpsc::UnboundedSender<Body>,
 }
 
 #[derive(Debug)]
@@ -58,7 +59,7 @@ async fn session(
     let mut media = FramedSend::new(connection.open_uni().await?, Channel::Media);
 
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Body>();
-    let (media_tx, mut media_rx) = mpsc::unbounded_channel::<v1::Capture>();
+    let (media_tx, mut media_rx) = mpsc::unbounded_channel::<Body>();
     // La hora de envío se pone aquí: el servidor calcula con ella la antigüedad.
     let control_writer = tokio::spawn(async move {
         while let Some(body) = control_rx.recv().await {
@@ -67,9 +68,12 @@ async fn session(
         Ok::<_, TransportError>(())
     });
     let media_writer = tokio::spawn(async move {
-        while let Some(capture) = media_rx.recv().await {
-            let seq = capture.seq;
-            let message = quic::envelope(seq, now_ms(), Body::Capture(capture));
+        while let Some(body) = media_rx.recv().await {
+            let id = match &body {
+                Body::Capture(capture) => capture.seq,
+                _ => 0,
+            };
+            let message = quic::envelope(id, now_ms(), body);
             media.send(&message).await?;
         }
         Ok::<_, TransportError>(())

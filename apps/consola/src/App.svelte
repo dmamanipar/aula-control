@@ -50,6 +50,51 @@
   );
   const live = $derived(hosts.filter((h) => h.remainingMs != null).length);
 
+  // Vista de pantallas.
+  let watching = $state(false);
+  let tiles = $state<Record<string, string>>({});
+  let enlarged = $state<string | null>(null);
+  let large = $state<string | null>(null);
+  const shown = $derived(targets.filter((h) => h.connected));
+  let polling = false;
+
+  async function look() {
+    if (!watching || polling) return;
+    polling = true;
+    try {
+      // Con una pantalla ampliada solo se mira esa.
+      const list = enlarged ? [enlarged] : shown.map((h) => h.host);
+      const maxWidth = enlarged ? 1600 : 360;
+      const result = await invoke<{ host: string; image: string | null }[]>("view", {
+        hosts: list,
+        maxWidth,
+      });
+      for (const tile of result) {
+        if (!tile.image) continue;
+        if (enlarged === tile.host) large = tile.image;
+        else tiles[tile.host] = tile.image;
+      }
+    } catch (e) {
+      notice = String(e);
+    } finally {
+      polling = false;
+    }
+  }
+
+  function toggleWatching() {
+    watching = !watching;
+    tiles = {};
+    enlarged = null;
+    large = null;
+    look();
+  }
+
+  function enlarge(host: string | null) {
+    enlarged = host;
+    large = host ? (tiles[host] ?? null) : null;
+    look();
+  }
+
   function clock(ms: number): string {
     const total = Math.ceil(ms / 1000);
     const two = (n: number) => String(n).padStart(2, "0");
@@ -225,8 +270,12 @@
 
   onMount(() => {
     const timer = setInterval(refresh, 1000);
+    const viewer = setInterval(look, 1500);
     refresh();
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      clearInterval(viewer);
+    };
   });
 </script>
 
@@ -312,6 +361,41 @@
     <div class="banner" role="status">
       <p>{notice}</p>
       {#each problems as problem}<p class="error">{problem}</p>{/each}
+    </div>
+  {/if}
+
+  <div class="viewbar">
+    <button class:danger={watching} onclick={toggleWatching}>
+      {watching ? "Dejar de ver pantallas" : `Ver pantallas de ${scope}`}
+    </button>
+    {#if watching}<span>Los alumnos ven un aviso mientras usted mira.</span>{/if}
+  </div>
+
+  {#if watching}
+    <div class="mosaic">
+      {#each shown as h (h.host)}
+        <button class="tile" onclick={() => enlarge(h.host)}>
+          {#if tiles[h.host]}
+            <img src={tiles[h.host]} alt="Pantalla de {h.host}" />
+          {:else}
+            <span class="waiting">Esperando imagen…</span>
+          {/if}
+          <span>{h.host}{h.fullName ? ` · ${h.fullName}` : ""}</span>
+        </button>
+      {:else}
+        <p>No hay equipos conectados.</p>
+      {/each}
+    </div>
+  {/if}
+
+  {#if enlarged}
+    <div class="overlay" role="dialog" aria-label="Pantalla ampliada">
+      <header>
+        <h1>{enlarged}</h1>
+        <span></span>
+        <button onclick={() => enlarge(null)}>Cerrar</button>
+      </header>
+      {#if large}<img src={large} alt="Pantalla de {enlarged}" />{/if}
     </div>
   {/if}
 
@@ -506,6 +590,50 @@
   }
   .number {
     font-variant-numeric: tabular-nums;
+  }
+  .viewbar {
+    display: flex;
+    align-items: center;
+    gap: 0.8rem;
+    margin-top: 0.8rem;
+  }
+  .mosaic {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr));
+    gap: 0.6rem;
+    margin-top: 0.6rem;
+  }
+  button.tile {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    padding: 0.4rem;
+    background: #1a3043;
+  }
+  .tile img {
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    object-fit: contain;
+    background: black;
+  }
+  .waiting {
+    display: grid;
+    place-items: center;
+    aspect-ratio: 16 / 9;
+    opacity: 0.6;
+  }
+  .overlay {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 0 1rem 1rem;
+    background: #10202e;
+  }
+  .overlay img {
+    flex: 1;
+    min-height: 0;
+    object-fit: contain;
   }
   .empty {
     text-align: center;

@@ -149,6 +149,7 @@ dependencies = [
  "aula-protocolo",
  "aula-seguridad",
  "aula-servidor",
+ "base64 0.22.1",
  "serde",
  "tauri",
  "tauri-build",

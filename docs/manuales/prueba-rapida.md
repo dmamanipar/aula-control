@@ -60,6 +60,7 @@ Los botones actúan sobre **todos** los equipos, o solo sobre los marcados en la
 | Enviar (mensaje) | muestra un texto hasta que el alumno pulsa Entendido |
 | Pedir entrega / Cerrar entrega | los alumnos eligen y envían sus archivos |
 | Abrir entregas | abre la carpeta de lo recibido |
+| Ver pantallas | muestra en miniatura las pantallas; un clic amplía una |
 | Abrir grabaciones | abre la carpeta de evidencias |
 
 Con sesiones en curso, cerrar la ventana solo la minimiza. En el alumno, la franja de grabación se puede
@@ -79,6 +80,9 @@ equipo pierde al docente (red caída o consola cerrada) durante 2 minutos, se de
 archivo queda en `datos\entregas\AAAA-MM-DD\HHMMSS_…\equipo_codigo_nombre\` y volver a entregar no reemplaza
 lo anterior. Pida antes el formulario para que la carpeta lleve el nombre del alumno. Al reiniciar el
 servidor hay que pedir la entrega otra vez.
+
+**Ver pantallas.** Las imágenes se renuevan solas y no se guardan. Mientras el docente mira, cada alumno ve el
+aviso «El docente está viendo su pantalla», se grabe o no; desaparece pocos segundos después de dejar de mirar.
 
 Sin interfaz gráfica sigue disponible `aula-servidor <datos> <pki\servidor>`, con órdenes escritas.
 No abra la consola y `aula-servidor` a la vez.
