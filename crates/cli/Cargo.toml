@@ -1,0 +1,17 @@
+[package]
+name = "aula-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aula"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aula-seguridad = { version = "0.1.0", path = "../seguridad" }
+aula-servidor = { version = "0.1.0", path = "../servidor" }

@@ -1,0 +1,326 @@
+// Contrato v1 entre agente, servidor de aula y consola.
+// Dueños: arquitecto + seguridad-acceso. Cambios solo compatibles hacia atrás:
+// campos nuevos con números nuevos; los eliminados se reservan con `reserved`.
+//
+// Framing sobre cada stream QUIC: longitud varint + Envelope.
+// Canales: control (bidireccional), captura/video (unidireccional), archivo (uno por transferencia).
+syntax = "proto3";
+
+package aula.v1;
+
+// ------------------------------------------------------------------ sobre
+message Envelope {
+  uint64 id = 1;            // correlación petición/respuesta
+  int64 sent_at_ms = 2;     // hora del emisor (solo informativa; el servidor manda)
+  oneof body {
+    // Conexión
+    AgentHello agent_hello = 10;
+    ServerWelcome server_welcome = 11;
+    Ping ping = 12;
+    // Registro (F-001)
+    RegistrationRequest registration_request = 20;
+    RegistrationSubmit registration_submit = 21;
+    RegistrationResult registration_result = 22;
+    // Sesión (F-001)
+    SessionStart session_start = 30;
+    SessionTime session_time = 31;
+    SessionEnd session_end = 32;
+    // Capturas y video
+    Capture capture = 40;
+    CaptureAck capture_ack = 41;
+    CaptureGap capture_gap = 42;
+    ThumbnailRequest thumbnail_request = 43;
+    Thumbnail thumbnail = 44;
+    StreamStart stream_start = 45;
+    StreamStop stream_stop = 46;
+    VideoFrame video_frame = 47;
+    KeyframeRequest keyframe_request = 48;
+    // Control remoto
+    InputEvent input_event = 50;
+    Lock lock = 51;
+    TextMessage text_message = 52;
+    // Archivos
+    FileOffer file_offer = 60;
+    FileRequest file_request = 61;
+    FileChunk file_chunk = 62;
+    FileDone file_done = 63;
+    FileError file_error = 64;
+    FileCollectRequest file_collect_request = 65;
+    // Acciones de aula (fase 2)
+    PowerAction power_action = 70;
+    LaunchApp launch_app = 71;
+    OpenUrl open_url = 72;
+  }
+}
+
+// ------------------------------------------------------------- conexión
+message AgentHello {
+  string hostname = 1;
+  string os = 2;                 // "Windows 11 23H2", "Ubuntu 24.04", ...
+  string os_user = 3;
+  uint32 session_id = 4;         // sesión del SO en la que corre el agente
+  string agent_version = 5;
+  repeated Monitor monitors = 6;
+  // La identidad del equipo la da su certificado TLS, no estos campos.
+}
+
+message Monitor {
+  int32 left = 1;
+  int32 top = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  string name = 5;
+  bool primary = 6;
+}
+
+message ServerWelcome {
+  string server_name = 1;
+  string classroom = 2;
+  Participant participant = 3;   // si el equipo ya estaba registrado
+  SessionStart active_session = 4; // si hay una sesión viva (reanudación)
+}
+
+message Ping {
+  int64 server_time_ms = 1;
+}
+
+// --------------------------------------------------------------- registro
+message RegistrationRequest {
+  string title = 1;              // texto opcional para el formulario
+  string error = 2;              // motivo si se reabre por un rechazo
+}
+
+message RegistrationSubmit {
+  string code = 1;
+  string full_name = 2;
+}
+
+message Participant {
+  string code = 1;
+  string full_name = 2;
+}
+
+message RegistrationResult {
+  bool accepted = 1;
+  string reason = 2;
+  Participant participant = 3;
+}
+
+// ----------------------------------------------------------------- sesión
+message SessionStart {
+  string session_id = 1;         // UUID asignado por el servidor
+  int64 remaining_ms = 2;        // lo que manda el agente: tiempo restante
+  int64 ends_at_server_ms = 3;   // informativo
+  uint32 capture_interval_ms = 4;
+  uint32 jpeg_quality = 5;       // fija durante toda la sesión
+  bool resumed = 6;              // true si es una reanudación tras un corte
+}
+
+message SessionTime {
+  string session_id = 1;
+  int64 remaining_ms = 2;
+  int64 extended_by_ms = 3;      // 0 si es solo una resincronización
+}
+
+message SessionEnd {
+  string session_id = 1;
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    TIME_UP = 1;
+    STOPPED_BY_TEACHER = 2;
+    SERVER_SHUTDOWN = 3;
+  }
+  Reason reason = 2;
+}
+
+// --------------------------------------------------------------- capturas
+enum ImageFormat {
+  IMAGE_FORMAT_UNSPECIFIED = 0;
+  JPEG = 1;
+  WEBP = 2;
+}
+
+message Capture {
+  string session_id = 1;
+  uint64 seq = 2;                // 1, 2, 3... por sesión
+  int64 captured_at_client_ms = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  ImageFormat format = 6;
+  bytes data = 7;
+  bool deferred = 8;             // enviada tras un corte de red
+}
+
+message CaptureAck {
+  string session_id = 1;
+  uint64 seq = 2;
+  string sha256 = 3;             // hash que el servidor registró en el manifiesto
+}
+
+message CaptureGap {
+  string session_id = 1;
+  int64 from_client_ms = 2;
+  int64 to_client_ms = 3;
+  enum Cause {
+    CAUSE_UNSPECIFIED = 0;
+    SECURE_DESKTOP = 1;          // UAC, pantalla de inicio de sesión
+    PERMISSION_DENIED = 2;       // portal de Wayland, TCC de macOS
+    CAPTURE_ERROR = 3;
+    BUFFER_OVERFLOW = 4;         // se perdieron capturas en un corte largo
+  }
+  Cause cause = 4;
+  string detail = 5;
+}
+
+message ThumbnailRequest {
+  uint32 max_width = 1;
+}
+
+message Thumbnail {
+  uint32 width = 1;
+  uint32 height = 2;
+  ImageFormat format = 3;
+  bytes data = 4;
+}
+
+// ------------------------------------------------------- video en vivo
+enum VideoCodec {
+  VIDEO_CODEC_UNSPECIFIED = 0;
+  H264 = 1;
+  MJPEG = 2;
+}
+
+message StreamStart {
+  string stream_id = 1;
+  repeated VideoCodec accepted_codecs = 2; // por orden de preferencia
+  uint32 max_width = 3;
+  uint32 max_fps = 4;
+  uint32 max_kbps = 5;
+  int32 monitor = 6;             // -1 = todos
+}
+
+message StreamStop {
+  string stream_id = 1;
+}
+
+message VideoFrame {
+  string stream_id = 1;
+  VideoCodec codec = 2;
+  bool keyframe = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  int64 pts_ms = 6;
+  bytes data = 7;
+}
+
+message KeyframeRequest {
+  string stream_id = 1;
+}
+
+// --------------------------------------------------------- control remoto
+message InputEvent {
+  // Coordenadas normalizadas 0..1 sobre el escritorio virtual completo.
+  oneof event {
+    PointerMove move = 1;
+    PointerButton button = 2;
+    Wheel wheel = 3;
+    Key key = 4;
+  }
+}
+
+message PointerMove {
+  float x = 1;
+  float y = 2;
+}
+
+message PointerButton {
+  enum Button {
+    BUTTON_UNSPECIFIED = 0;
+    LEFT = 1;
+    RIGHT = 2;
+    MIDDLE = 3;
+  }
+  Button button = 1;
+  bool pressed = 2;
+  float x = 3;
+  float y = 4;
+}
+
+message Wheel {
+  int32 dx = 1;
+  int32 dy = 2;
+}
+
+message Key {
+  uint32 usb_hid_usage = 1;      // código físico independiente del idioma
+  string text = 2;               // texto producido, si lo hay
+  bool pressed = 3;
+  bool ctrl_alt_del = 4;         // secuencia de atención segura
+}
+
+message Lock {
+  bool active = 1;
+  string text = 2;
+}
+
+message TextMessage {
+  string text = 1;
+}
+
+// -------------------------------------------------------------- archivos
+message FileOffer {
+  string file_id = 1;
+  string name = 2;               // solo nombre, sin rutas
+  uint64 size = 3;
+  string sha256 = 4;
+}
+
+message FileRequest {
+  string file_id = 1;
+  uint64 offset = 2;             // > 0 para reanudar
+}
+
+message FileChunk {
+  string file_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+message FileDone {
+  string file_id = 1;
+  string sha256 = 2;
+}
+
+message FileError {
+  string file_id = 1;
+  string reason = 2;
+}
+
+message FileCollectRequest {
+  string collect_id = 1;
+  string instructions = 2;       // lo que verá el alumno
+  repeated string allowed_extensions = 3;
+  uint64 max_total_bytes = 4;
+}
+
+// --------------------------------------------------- acciones de aula
+message PowerAction {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    REBOOT = 1;
+    SHUTDOWN = 2;
+    LOGOFF = 3;
+  }
+  Action action = 1;
+  uint32 delay_s = 2;
+  string notice = 3;
+}
+
+message LaunchApp {
+  string program = 1;            // validado contra la lista permitida del aula
+  repeated string args = 2;
+}
+
+message OpenUrl {
+  string url = 1;
+}

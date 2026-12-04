@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocolo",
+    "crates/seguridad",
+    "crates/captura",
+    "crates/video",
+    "crates/agente",
+    "crates/servidor",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "LicenseRef-Propietaria"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+# Todo bloque unsafe debe llevar un comentario // SAFETY: (regla de CLAUDE.md)
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"

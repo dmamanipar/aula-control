@@ -1,0 +1,13 @@
+target/
+node_modules/
+dist/
+__pycache__/
+*.pyc
+grabaciones/
+*.pem
+*.key
+.env
+# Datos del servidor en ejecución
+*.db
+*.db-shm
+*.db-wal

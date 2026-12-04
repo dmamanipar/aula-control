@@ -1,0 +1,20 @@
+[package]
+name = "aula-protocolo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+prost = "0.14.1"
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "time"] }
+
+[build-dependencies]
+prost-build = "0.14.1"
+protox = "0.9.1"

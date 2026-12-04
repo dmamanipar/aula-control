@@ -1,0 +1,21 @@
+[package]
+name = "aula-protocolo-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+aula-protocolo = { path = ".." }
+
+[[bin]]
+name = "decodificar_mensaje"
+path = "fuzz_targets/decodificar_mensaje.rs"
+test = false
+doc = false
+
+# Fuera del workspace principal: necesita nightly.
+[workspace]
