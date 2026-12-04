@@ -198,6 +198,15 @@ async fn full_flow_over_the_network() {
 }
 
 #[tokio::test]
+async fn a_rejected_capture_is_reported_to_the_agent() {
+    let class = classroom().await;
+    let (mut agent, _) = Agent::connect(&class, "pc-01").await;
+    let ack = agent.capture("no-existe", 1).await;
+    assert!(ack.sha256.is_empty());
+    assert!(!ack.rejected_reason.is_empty());
+}
+
+#[tokio::test]
 async fn the_clock_tells_the_agent_when_time_is_up() {
     let class = classroom().await;
     let (mut agent, _) = Agent::connect(&class, "pc-01").await;

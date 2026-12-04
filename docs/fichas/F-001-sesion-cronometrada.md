@@ -23,6 +23,8 @@ El docente identifica a cada participante con un formulario, inicia una sesión 
 ## Contrato (`proto/`)
 Usa `RegistrationRequest`, `RegistrationSubmit`, `RegistrationResult`, `SessionStart`, `SessionTime`, `SessionEnd`, `Capture`, `CaptureAck` y `CaptureGap` de `proto/aula/v1/aula.proto` (v1 inicial).
 
+Cambio aprobado (2026-12-04): `CaptureAck.rejected_reason = 4`, para que el agente no reenvíe una captura rechazada.
+
 ## Reparto
 | Subagente | Qué hace | Carpetas |
 |---|---|---|
@@ -57,7 +59,20 @@ Hecho y probado sin red ni interfaz: framing del contrato (`crates/protocolo`), 
 
 También: certificados del aula y TLS mutuo (`crates/seguridad`), canales QUIC (`crates/protocolo`) y servicio de red del servidor (`crates/servidor/src/net.rs`), probados con un agente simulado.
 
-Pendiente: agente y captura en Windows, codificación JPEG, consola y ventana del alumno, pruebas de aceptación en `pruebas/`, revisión de seguridad.
+Después: captura en Windows, JPEG, lógica del agente (`crates/agente`) y ventana del alumno (`apps/alumno`). Probado de punta a punta en un solo equipo con la ventana en modo de prueba.
+
+Estado de los criterios que faltaban:
+
+| Criterio | Estado |
+|---|---|
+| C1, C2, C11 | implementados; el bloqueo a pantalla completa no se ha probado y cubre un solo monitor |
+| C5, C8, C10 | con pruebas automáticas del agente contra el servidor |
+
+Pendiente: consola gráfica del docente, pruebas de aceptación en `pruebas/`, revisión de seguridad, CI de `apps/alumno`.
+
+## Desviaciones por confirmar
+- La captura usa GDI, no DXGI como indica ADR-0001; basta para capturas periódicas.
+- El agente corre dentro de la ventana del alumno hasta que exista el servicio (F-002): hoy el alumno puede terminarlo.
 
 ## Decisiones tomadas al implementar (por confirmar)
 - `sha256_anterior` es el hash de la **línea anterior** del manifiesto, no de la imagen anterior: así la cadena protege también horas y marcas.
@@ -71,7 +86,6 @@ Pendiente: agente y captura en Windows, codificación JPEG, consola y ventana de
 - El alta de equipos es manual (copiar archivos) y no hay revocación de certificados.
 - `ca.key` permite dar de alta equipos: no debe copiarse a los equipos de los alumnos.
 - Quien tenga administrador en un equipo puede extraer su certificado y enviar capturas falsas de ese equipo; no hay límite de ritmo.
-- El contrato no tiene forma de avisar al agente de que una captura fue rechazada: sin ella la reenviaría siempre. Decidirlo antes de hacer el agente.
 - `rustls` marca obsoleto el proveedor `ring` (sin algoritmos poscuánticos).
 - Un corte de energía entre escribir el manifiesto y la base de datos puede duplicar una captura al reenviarse; una línea a medio escribir impide seguir añadiendo en esa sesión.
 - En Windows la clave privada hereda los permisos de la carpeta de datos: el instalador debe restringirla.
@@ -85,4 +99,4 @@ aula-servidor datos pki/servidor 0.0.0.0:9500
 cargo run -p aula-servidor --example agente_simulado -- pki/equipos/PC-01 127.0.0.1:9500 A-1 "Ana Ruiz"
 ```
 
-En la consola del servidor: `formulario PC-01`, `iniciar PC-01 1 5`, `ampliar PC-01 1`, `finalizar PC-01`. El servidor usa el puerto **UDP** 9500. El agente simulado no captura la pantalla ni reconecta.
+En la consola del servidor: `formulario PC-01`, `iniciar PC-01 1 5`, `ampliar PC-01 1`, `finalizar PC-01`. El servidor usa el puerto **UDP** 9500. El agente simulado no captura la pantalla ni reconecta; para la ventana real ver `docs/manuales/prueba-rapida.md`.

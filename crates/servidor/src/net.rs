@@ -414,15 +414,36 @@ impl Hub {
         };
         match self.server.add_capture(host, input, now_ms()).await {
             Ok(sha256) => {
-                let ack = Body::CaptureAck(v1::CaptureAck {
-                    session_id: capture.session_id,
-                    seq: capture.seq,
-                    sha256,
-                });
-                self.state.lock().await.send(host, ack);
+                self.acknowledge(host, capture, sha256, String::new()).await;
             }
-            Err(e) => warn!(%host, seq = capture.seq, "captura rechazada: {e}"),
+            Err(
+                e @ (ServerError::OutsideSession
+                | ServerError::NoLiveSession
+                | ServerError::BadImage),
+            ) => {
+                warn!(%host, seq = capture.seq, "captura rechazada: {e}");
+                let reason = e.to_string();
+                self.acknowledge(host, capture, String::new(), reason).await;
+            }
+            // Fallo pasajero (disco, base de datos): sin acuse, el agente la reenviará.
+            Err(e) => warn!(%host, seq = capture.seq, "captura no guardada: {e}"),
         }
+    }
+
+    async fn acknowledge(
+        &self,
+        host: &str,
+        capture: v1::Capture,
+        sha256: String,
+        rejected_reason: String,
+    ) {
+        let ack = Body::CaptureAck(v1::CaptureAck {
+            session_id: capture.session_id,
+            seq: capture.seq,
+            sha256,
+            rejected_reason,
+        });
+        self.state.lock().await.send(host, ack);
     }
 
     // --------------------------------------------------------- órdenes del docente

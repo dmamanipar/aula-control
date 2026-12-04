@@ -11,3 +11,4 @@ grabaciones/
 *.db
 *.db-shm
 *.db-wal
+**/src-tauri/gen/

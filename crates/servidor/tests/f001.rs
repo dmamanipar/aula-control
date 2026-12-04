@@ -240,6 +240,34 @@ async fn c8_deferred_and_resent_captures() {
 }
 
 #[tokio::test]
+async fn a_restarted_agent_can_reuse_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path()).await;
+    let session = started(&server, "pc1", T0).await;
+    send(&server, "pc1", &session, 1, T0 + 10_000, 0)
+        .await
+        .unwrap();
+    let capture = CaptureInput {
+        session_id: &session.id,
+        seq: 1,
+        jpeg: &jpeg(200),
+        client_captured_ms: 0,
+        client_sent_ms: 0,
+        deferred: false,
+    };
+    server
+        .add_capture("pc1", capture, T0 + 20_000)
+        .await
+        .unwrap();
+    server
+        .stop(&session.id, "docente", T0 + 30_000)
+        .await
+        .unwrap();
+    server.tick(T0 + 40_000).await.unwrap();
+    assert_eq!(report(&server, &server.folder_of(&session)).captures, 2);
+}
+
+#[tokio::test]
 async fn c9_restart_resumes_with_the_same_end() {
     let dir = tempfile::tempdir().unwrap();
     let first = server(dir.path()).await;

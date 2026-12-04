@@ -1,0 +1,12 @@
+//! Lógica del agente de sesión: conexión, formulario, grabación y reenvíos.
+//!
+//! No dibuja nada. Quien la use **debe** mostrar un indicador mientras
+//! [`Status::recording`] devuelva datos (regla de privacidad de `CLAUDE.md`).
+
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+
+mod agent;
+mod capture;
+mod link;
+
+pub use agent::{run, Command, Form, Participant, Recording, Settings, Status};

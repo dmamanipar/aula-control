@@ -5,5 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[dependencies]
+aula-captura = { path = "../captura" }
+jpeg-encoder = "0.7"
+thiserror = "2"
+
 [lints]
 workspace = true

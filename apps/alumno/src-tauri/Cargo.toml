@@ -1,0 +1,23 @@
+[package]
+name = "aula-alumno"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "LicenseRef-Propietaria"
+
+# Fuera del workspace principal: necesita las dependencias gráficas de Tauri.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+aula-agente = { path = "../../../crates/agente" }
+aula-captura = { path = "../../../crates/captura" }
+aula-seguridad = { path = "../../../crates/seguridad" }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["sync", "time"] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]

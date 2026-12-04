@@ -1,0 +1,429 @@
+//! Estado del agente. El servidor manda; el reloj local solo detiene la grabación
+//! si deja de llegar el aviso (F-001, C10).
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use aula_captura::Capturador;
+use aula_protocolo::v1::{self, capture_gap::Cause, envelope::Body};
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+use tracing::warn;
+
+use crate::capture::{self, now_ms, Shot};
+use crate::link::{self, Event, Outbox};
+
+/// Margen sobre el reloj local para que el aviso del servidor llegue antes (máx. 5 s).
+const DEADLINE_GRACE: Duration = Duration::from_secs(3);
+const RESEND_AFTER: Duration = Duration::from_secs(30);
+const HOUSEKEEPING: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy)]
+pub struct Settings {
+    pub server: SocketAddr,
+    /// Capturas sin acuse que se conservan en memoria durante un corte.
+    pub max_pending: usize,
+    pub max_pending_bytes: usize,
+}
+
+impl Settings {
+    pub fn new(server: SocketAddr) -> Self {
+        Self {
+            server,
+            max_pending: 120,
+            max_pending_bytes: 96 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Participant {
+    pub code: String,
+    pub full_name: String,
+}
+
+/// Formulario abierto por orden del servidor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Form {
+    /// Motivo del último rechazo.
+    pub error: String,
+    /// Enviado y a la espera de respuesta.
+    pub sending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recording {
+    pub session_id: String,
+    /// Cuenta regresiva que se muestra; la hora válida es la del servidor.
+    pub ends_at: Instant,
+}
+
+/// Lo que la ventana del alumno necesita saber.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Status {
+    pub connected: bool,
+    pub form: Option<Form>,
+    pub participant: Option<Participant>,
+    pub recording: Option<Recording>,
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Submit { code: String, full_name: String },
+}
+
+struct Session {
+    id: String,
+    interval: Duration,
+    quality: u8,
+    ends_at: Instant,
+    next_capture: Instant,
+}
+
+struct Pending {
+    capture: v1::Capture,
+    sent: Option<Instant>,
+}
+
+struct Gap {
+    session_id: String,
+    from_ms: i64,
+    cause: Cause,
+    detail: String,
+}
+
+fn millis(ms: i64) -> Duration {
+    Duration::from_millis(u64::try_from(ms).unwrap_or(0))
+}
+
+struct Agent {
+    settings: Settings,
+    status: watch::Sender<Status>,
+    outbox: Option<Outbox>,
+    session: Option<Session>,
+    /// Sobrevive a la reconexión: no se repiten números dentro de una sesión.
+    numbering: Option<(String, u64)>,
+    pending: VecDeque<Pending>,
+    open_gap: Option<Gap>,
+    /// Huecos cerrados que esperan conexión.
+    gaps: Vec<v1::CaptureGap>,
+}
+
+impl Agent {
+    fn control(&self, body: Body) -> bool {
+        self.outbox
+            .as_ref()
+            .is_some_and(|o| o.control.send(body).is_ok())
+    }
+
+    fn publish_recording(&self) {
+        let recording = self.session.as_ref().map(|s| Recording {
+            session_id: s.id.clone(),
+            ends_at: s.ends_at,
+        });
+        self.status.send_modify(|st| st.recording = recording);
+    }
+
+    fn follow(&mut self, start: &v1::SessionStart) {
+        let ends_at = Instant::now() + millis(start.remaining_ms);
+        match self.session.as_mut() {
+            Some(s) if s.id == start.session_id => s.ends_at = ends_at,
+            _ => {
+                self.stop_recording();
+                if self.numbering.as_ref().map(|n| &n.0) != Some(&start.session_id) {
+                    self.numbering = Some((start.session_id.clone(), 0));
+                }
+                self.session = Some(Session {
+                    id: start.session_id.clone(),
+                    interval: millis(i64::from(start.capture_interval_ms).max(1_000)),
+                    quality: u8::try_from(start.jpeg_quality).unwrap_or(70),
+                    ends_at,
+                    next_capture: Instant::now(),
+                });
+            }
+        }
+        self.publish_recording();
+    }
+
+    fn stop_recording(&mut self) {
+        self.close_gap();
+        self.session = None;
+        self.publish_recording();
+        self.flush_gaps();
+    }
+
+    fn close_gap(&mut self) {
+        if let Some(gap) = self.open_gap.take() {
+            self.add_gap(gap, now_ms());
+        }
+    }
+
+    fn add_gap(&mut self, gap: Gap, to_ms: i64) {
+        self.gaps.push(v1::CaptureGap {
+            session_id: gap.session_id,
+            from_client_ms: gap.from_ms,
+            to_client_ms: to_ms,
+            cause: gap.cause.into(),
+            detail: gap.detail,
+        });
+    }
+
+    fn flush_gaps(&mut self) {
+        while let Some(gap) = self.gaps.first() {
+            if !self.control(Body::CaptureGap(gap.clone())) {
+                break;
+            }
+            self.gaps.remove(0);
+        }
+    }
+
+    fn send_pending(&mut self, only_stale: bool) {
+        let Some(outbox) = &self.outbox else { return };
+        let now = Instant::now();
+        for item in &mut self.pending {
+            let due = match item.sent {
+                None => true,
+                Some(sent) => !only_stale || now.duration_since(sent) >= RESEND_AFTER,
+            };
+            if due && outbox.media.send(item.capture.clone()).is_ok() {
+                item.sent = Some(now);
+            }
+        }
+    }
+
+    /// Descarta las más antiguas si el corte es demasiado largo, y lo deja anotado.
+    fn trim_pending(&mut self) {
+        let mut bytes: usize = self.pending.iter().map(|p| p.capture.data.len()).sum();
+        while self.pending.len() > self.settings.max_pending
+            || bytes > self.settings.max_pending_bytes
+        {
+            let Some(lost) = self.pending.pop_front() else {
+                break;
+            };
+            bytes -= lost.capture.data.len();
+            let gap = Gap {
+                session_id: lost.capture.session_id,
+                from_ms: lost.capture.captured_at_client_ms,
+                cause: Cause::BufferOverflow,
+                detail: format!("captura {} descartada", lost.capture.seq),
+            };
+            let to = gap.from_ms;
+            self.add_gap(gap, to);
+        }
+    }
+
+    fn on_shot(&mut self, shot: Shot) {
+        // Una captura que termina tras el fin de la sesión se descarta.
+        if self.session.as_ref().map(|s| &s.id) != Some(&shot.session_id) {
+            return;
+        }
+        match shot.result {
+            Ok(image) => {
+                self.close_gap();
+                let Some((_, last)) = self.numbering.as_mut() else {
+                    return;
+                };
+                *last += 1;
+                let capture = v1::Capture {
+                    session_id: shot.session_id,
+                    seq: *last,
+                    captured_at_client_ms: shot.taken_at_ms,
+                    width: image.width,
+                    height: image.height,
+                    format: v1::ImageFormat::Jpeg.into(),
+                    data: image.jpeg,
+                    deferred: self.outbox.is_none(),
+                };
+                self.pending.push_back(Pending {
+                    capture,
+                    sent: None,
+                });
+                self.trim_pending();
+                self.send_pending(true);
+            }
+            Err((cause, detail)) => {
+                if self.open_gap.is_none() {
+                    warn!("no se puede capturar: {cause:?} {detail}");
+                    self.open_gap = Some(Gap {
+                        session_id: shot.session_id,
+                        from_ms: shot.taken_at_ms,
+                        cause,
+                        detail,
+                    });
+                }
+            }
+        }
+        self.flush_gaps();
+    }
+
+    fn on_message(&mut self, body: Body) {
+        match body {
+            Body::ServerWelcome(welcome) => {
+                let participant = welcome.participant.map(|p| Participant {
+                    code: p.code,
+                    full_name: p.full_name,
+                });
+                self.status.send_modify(|st| {
+                    st.connected = true;
+                    // Si sigue pendiente, el servidor lo vuelve a pedir enseguida.
+                    st.form = None;
+                    st.participant = participant;
+                });
+                match welcome.active_session {
+                    Some(start) => self.follow(&start),
+                    None => self.stop_recording(),
+                }
+                // Lo que quedó sin acuse sale ahora, marcado como diferido.
+                for item in &mut self.pending {
+                    item.capture.deferred = true;
+                }
+                self.send_pending(false);
+                self.flush_gaps();
+            }
+            Body::RegistrationRequest(request) => self.status.send_modify(|st| {
+                st.form = Some(Form {
+                    error: request.error,
+                    sending: false,
+                });
+            }),
+            Body::RegistrationResult(result) => self.status.send_modify(|st| {
+                if result.accepted {
+                    st.form = None;
+                    st.participant = result.participant.map(|p| Participant {
+                        code: p.code,
+                        full_name: p.full_name,
+                    });
+                } else if let Some(form) = st.form.as_mut() {
+                    form.error = result.reason;
+                    form.sending = false;
+                }
+            }),
+            Body::SessionStart(start) => self.follow(&start),
+            Body::SessionTime(time) => {
+                if let Some(s) = self.session.as_mut() {
+                    if s.id == time.session_id {
+                        s.ends_at = Instant::now() + millis(time.remaining_ms);
+                        self.publish_recording();
+                    }
+                }
+            }
+            Body::SessionEnd(end) => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.id == end.session_id)
+                {
+                    self.stop_recording();
+                }
+            }
+            // Aceptada o rechazada de forma definitiva: en ambos casos se suelta.
+            Body::CaptureAck(ack) => {
+                if !ack.rejected_reason.is_empty() {
+                    warn!(seq = ack.seq, "captura rechazada: {}", ack.rejected_reason);
+                }
+                self.pending
+                    .retain(|p| p.capture.seq != ack.seq || p.capture.session_id != ack.session_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_command(&mut self, command: Command) {
+        let Command::Submit { code, full_name } = command;
+        if self.status.borrow().form.is_none() {
+            return;
+        }
+        let body = Body::RegistrationSubmit(v1::RegistrationSubmit { code, full_name });
+        let sent = self.control(body);
+        self.status.send_modify(|st| {
+            if let Some(form) = st.form.as_mut() {
+                form.sending = sent;
+                form.error = if sent {
+                    String::new()
+                } else {
+                    "Sin conexión con el servidor. Inténtelo de nuevo.".to_owned()
+                };
+            }
+        });
+    }
+
+    fn on_link(&mut self, event: Event) {
+        match event {
+            Event::Connected(outbox) => self.outbox = Some(outbox),
+            Event::Message(message) => {
+                if let Some(body) = message.body {
+                    self.on_message(body);
+                }
+            }
+            Event::Disconnected => {
+                self.outbox = None;
+                self.status.send_modify(|st| {
+                    st.connected = false;
+                    if let Some(form) = st.form.as_mut() {
+                        form.sending = false;
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Ejecuta el agente hasta que se cierre el canal de órdenes.
+pub async fn run(
+    tls: rustls::ClientConfig,
+    settings: Settings,
+    capturer: Box<dyn Capturador>,
+    mut commands: mpsc::Receiver<Command>,
+    status: watch::Sender<Status>,
+) -> std::io::Result<()> {
+    let (requests, mut shots) = capture::spawn(capturer)?;
+    let (events_tx, mut events) = mpsc::channel(16);
+    let link = tokio::spawn(link::maintain(tls, settings.server, events_tx));
+    let mut agent = Agent {
+        settings,
+        status,
+        outbox: None,
+        session: None,
+        numbering: None,
+        pending: VecDeque::new(),
+        open_gap: None,
+        gaps: Vec::new(),
+    };
+    let mut housekeeping = tokio::time::interval(HOUSEKEEPING);
+
+    loop {
+        let next = agent.session.as_ref().map(|s| s.next_capture);
+        tokio::select! {
+            command = commands.recv() => match command {
+                Some(command) => agent.on_command(command),
+                None => break,
+            },
+            Some(event) = events.recv() => agent.on_link(event),
+            Some(shot) = shots.recv() => agent.on_shot(shot),
+            () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
+                if let Some(s) = agent.session.as_mut() {
+                    s.next_capture += s.interval;
+                    // Si hay una captura en curso, esta se salta.
+                    let _ = requests.try_send(capture::Request {
+                        session_id: s.id.clone(),
+                        quality: s.quality,
+                    });
+                }
+            }
+            _ = housekeeping.tick() => {
+                let expired = agent
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| Instant::now() >= s.ends_at + DEADLINE_GRACE);
+                if expired {
+                    warn!("venció el reloj local: se deja de grabar");
+                    agent.stop_recording();
+                }
+                agent.send_pending(true);
+            }
+        }
+    }
+    link.abort();
+    Ok(())
+}

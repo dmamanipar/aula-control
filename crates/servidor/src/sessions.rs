@@ -499,14 +499,17 @@ impl Server {
         }
         let _guard = self.write.lock().await;
         let session = self.open_session(host, capture.session_id).await?;
-        let known: Option<(String,)> =
-            sqlx::query_as("SELECT sha256 FROM captures WHERE session_id = ? AND seq = ?")
-                .bind(&session.id)
-                .bind(capture.seq)
-                .fetch_optional(&self.db)
-                .await?;
-        if let Some((sha256,)) = known {
-            return Ok(sha256);
+        let digest = evidence::sha256_hex(capture.jpeg);
+        let known: Option<(i64,)> = sqlx::query_as(
+            "SELECT seq FROM captures WHERE session_id = ? AND seq = ? AND sha256 = ?",
+        )
+        .bind(&session.id)
+        .bind(capture.seq)
+        .bind(&digest)
+        .fetch_optional(&self.db)
+        .await?;
+        if known.is_some() {
+            return Ok(digest);
         }
 
         let age = capture
