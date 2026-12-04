@@ -358,3 +358,53 @@ async fn c7_signature_from_another_server_is_rejected() {
     let stranger = server(other.path()).await;
     assert!(!report(&stranger, &folder).problems.is_empty());
 }
+
+#[tokio::test]
+async fn a_host_cannot_flood_the_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path()).await;
+    let session = started(&server, "pc1", T0).await;
+    // Al empezar solo cabe el margen.
+    for seq in 1..=20 {
+        send(&server, "pc1", &session, seq, T0 + 1_000, 0)
+            .await
+            .unwrap();
+    }
+    for seq in 21..=25 {
+        assert!(matches!(
+            send(&server, "pc1", &session, seq, T0 + 1_000, 0).await,
+            Err(ServerError::TooManyCaptures)
+        ));
+    }
+    // Un reenvío de algo ya guardado sigue teniendo acuse.
+    send(&server, "pc1", &session, 3, T0 + 1_000, 0)
+        .await
+        .unwrap();
+    // Con el tiempo se admiten más.
+    send(&server, "pc1", &session, 26, T0 + MIN, 0)
+        .await
+        .unwrap();
+    let audit = server.audit(&session.id).await.unwrap();
+    assert_eq!(
+        audit.iter().filter(|e| e.action == "capture_limit").count(),
+        1
+    );
+
+    for _ in 0..500 {
+        server
+            .add_gap("pc1", &session.id, 0, 1, "x", T0 + MIN)
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        server
+            .add_gap("pc1", &session.id, 0, 1, "x", T0 + MIN)
+            .await,
+        Err(ServerError::TooManyGaps)
+    ));
+    // Los cortes que ve el servidor tienen su propio cupo.
+    server
+        .add_link_gap("pc1", &session.id, T0, "corte", T0 + MIN)
+        .await
+        .unwrap();
+}

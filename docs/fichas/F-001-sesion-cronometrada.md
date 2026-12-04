@@ -101,3 +101,9 @@ cargo run -p aula-servidor --example agente_simulado -- pki/equipos/PC-01 127.0.
 ```
 
 En la consola del servidor: `formulario PC-01`, `iniciar PC-01 1 5`, `ampliar PC-01 1`, `finalizar PC-01`. El servidor usa el puerto **UDP** 9500. El agente simulado no captura la pantalla ni reconecta; para la ventana real ver `docs/manuales/prueba-rapida.md`.
+
+## Revisión de seguridad (I5 e I6)
+- Una sesión admite las capturas que caben en el tiempo transcurrido (más un 10 % y 20 de margen) y 500
+  huecos de cada origen.
+- La pérdida y la recuperación de la conexión durante una sesión se anotan en el manifiesto.
+- Si el servidor se detiene de golpe no hay anotación de pérdida, solo la de reconexión.

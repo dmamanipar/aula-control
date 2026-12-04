@@ -3,6 +3,7 @@
 //! Todas las operaciones reciben `now` (milisegundos del reloj del servidor), lo que
 //! permite probarlas sin esperar. En producción lo alimenta [`Server::run_clock`].
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,9 +25,17 @@ const SEAL_GRACE_MS: i64 = 5_000;
 /// Margen para la latencia de red de la última captura.
 const END_TOLERANCE_MS: i64 = 1_000;
 const MAX_CAPTURE_BYTES: usize = 7 * 1024 * 1024;
+/// Capturas admitidas por encima del ritmo de la sesión (reinicios del agente, desfases).
+const SPARE_CAPTURES: i64 = 20;
+/// Huecos que admite una sesión de cada origen: el equipo y el propio servidor.
+const MAX_GAPS: u32 = 500;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
+    #[error("el equipo envía más capturas de las que admite la sesión")]
+    TooManyCaptures,
+    #[error("la sesión ya tiene demasiados huecos anotados")]
+    TooManyGaps,
     #[error(transparent)]
     Registration(#[from] RegistrationError),
     #[error("el equipo {0} aún no ha registrado código y nombre")]
@@ -185,6 +194,8 @@ pub struct Server {
     key: SigningKey,
     /// Serializa los cambios de estado y la escritura de manifiestos.
     write: Mutex<()>,
+    /// Huecos anotados por sesión; `true` los del servidor. Vuelve a cero al reiniciar.
+    gaps: std::sync::Mutex<HashMap<(String, bool), u32>>,
 }
 
 impl Server {
@@ -207,6 +218,7 @@ impl Server {
             recordings,
             key,
             write: Mutex::new(()),
+            gaps: std::sync::Mutex::default(),
         })
     }
 
@@ -554,6 +566,8 @@ impl Server {
             return Err(ServerError::OutsideSession);
         }
 
+        self.check_rate(&session, now).await?;
+
         let clock = local_time(taken_at).format("%H%M%S").to_string();
         let entry = evidence::append(
             &self.folder_of(&session),
@@ -587,15 +601,84 @@ impl Server {
         cause: &str,
         now: i64,
     ) -> Result<()> {
+        self.gap(
+            host,
+            session_id,
+            from_client_ms,
+            to_client_ms,
+            cause,
+            now,
+            false,
+        )
+        .await
+    }
+
+    /// Anota un corte de la conexión observado por el propio servidor. Las horas son
+    /// las del servidor.
+    pub async fn add_link_gap(
+        &self,
+        host: &str,
+        session_id: &str,
+        from_ms: i64,
+        detail: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.gap(host, session_id, from_ms, now, detail, now, true)
+            .await
+    }
+
+    /// Un equipo no puede guardar más capturas que las que caben en el tiempo
+    /// transcurrido: así no llena el disco. El primer exceso queda en la auditoría.
+    async fn check_rate(&self, session: &Session, now: i64) -> Result<()> {
+        let end = session.ended_at.unwrap_or(session.ends_at);
+        let elapsed = (now.min(end) - session.started_at).max(0);
+        let due = elapsed / session.capture_interval_ms.max(1_000);
+        let allowed = due + due / 10 + SPARE_CAPTURES;
+        if self.capture_count(&session.id).await? < allowed {
+            return Ok(());
+        }
+        let (noted,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM audit WHERE session_id = ? AND action = 'capture_limit'",
+        )
+        .bind(&session.id)
+        .fetch_one(&self.db)
+        .await?;
+        if noted == 0 {
+            let mut tx = self.db.begin().await?;
+            insert_audit(&mut tx, &session.id, "servidor", "capture_limit", 0, now).await?;
+            tx.commit().await?;
+        }
+        Err(ServerError::TooManyCaptures)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn gap(
+        &self,
+        host: &str,
+        session_id: &str,
+        from_ms: i64,
+        to_ms: i64,
+        cause: &str,
+        now: i64,
+        by_server: bool,
+    ) -> Result<()> {
         let _guard = self.write.lock().await;
         let session = self.open_session(host, session_id).await?;
+        {
+            let mut gaps = self.gaps.lock().unwrap_or_else(|e| e.into_inner());
+            let count = gaps.entry((session.id.clone(), by_server)).or_default();
+            if *count >= MAX_GAPS {
+                return Err(ServerError::TooManyGaps);
+            }
+            *count += 1;
+        }
         let cause: String = cause.chars().take(200).collect();
-        let duration = to_client_ms.saturating_sub(from_client_ms).max(0);
+        let duration = to_ms.saturating_sub(from_ms).max(0);
         evidence::append(
             &self.folder_of(&session),
             NewEntry {
                 server_ms: now,
-                client_ms: from_client_ms,
+                client_ms: from_ms,
                 deferred: false,
                 content: Content::Gap {
                     detail: format!("{cause}; duración {duration} ms"),

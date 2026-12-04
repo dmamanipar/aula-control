@@ -154,6 +154,8 @@ struct State {
     noted: HashMap<(String, Intervention), String>,
     /// Envíos en curso (equipo, archivo) y la conexión que los pidió.
     sending: HashMap<(String, String), u64>,
+    /// Cuándo se perdió cada equipo que estaba en una sesión.
+    lost: HashMap<String, i64>,
 }
 
 impl State {
@@ -419,6 +421,18 @@ impl Hub {
             // El equipo retira el control y la vista al perder la conexión.
             state.controls.remove(host);
             state.views.remove(host);
+            if let Some(session) = self.server.live_session(host).await? {
+                let now = now_ms();
+                state.lost.insert(host.to_owned(), now);
+                self.link_gap(
+                    host,
+                    &session.id,
+                    now,
+                    "conexión perdida con el equipo",
+                    now,
+                )
+                .await;
+            }
             self.record(&mut state).await?;
         }
         result
@@ -434,6 +448,14 @@ impl Hub {
         let mut state = self.state.lock().await;
         let participant = self.server.participant(host).await?;
         let live = self.server.live_session(host).await?;
+        // Una sesión solo empieza con el equipo conectado: esto es una reconexión.
+        // Se anota antes de que lleguen las capturas diferidas.
+        if let Some(session) = &live {
+            let now = now_ms();
+            let from = state.lost.remove(host).unwrap_or(now);
+            self.link_gap(host, &session.id, from, "equipo reconectado", now)
+                .await;
+        }
         state.next_generation += 1;
         let generation = state.next_generation;
         let agent = Agent {
@@ -471,6 +493,17 @@ impl Hub {
                 .close(VarInt::from_u32(3), b"reemplazada por otra conexion");
         }
         Ok(generation)
+    }
+
+    /// Los cortes se registran, no se ocultan. Un fallo al anotar no corta al equipo.
+    async fn link_gap(&self, host: &str, session_id: &str, from: i64, detail: &str, now: i64) {
+        let result = self
+            .server
+            .add_link_gap(host, session_id, from, detail, now)
+            .await;
+        if let Err(e) = result {
+            warn!(%host, "corte no anotado: {e}");
+        }
     }
 
     async fn handle(
@@ -785,6 +818,7 @@ impl Hub {
             Err(
                 e @ (ServerError::OutsideSession
                 | ServerError::NoLiveSession
+                | ServerError::TooManyCaptures
                 | ServerError::BadImage),
             ) => {
                 warn!(%host, seq = capture.seq, "captura rechazada: {e}");

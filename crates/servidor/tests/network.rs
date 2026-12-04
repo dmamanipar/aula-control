@@ -379,3 +379,36 @@ async fn asking_for_a_file_again_does_not_multiply_the_transfers() {
     assert!(second.is_err(), "hubo más de un envío");
     while first.recv().await.unwrap().is_some() {}
 }
+
+#[tokio::test]
+async fn losing_the_connection_during_a_session_leaves_a_trace() {
+    let class = classroom().await;
+    let (mut agent, _) = Agent::connect(&class, "pc-01").await;
+    agent.register(&class, "pc-01").await;
+    let session = class
+        .hub
+        .start_session("pc-01", PARAMS, "docente")
+        .await
+        .unwrap();
+    let manifest = class.server.folder_of(&session).join("manifiesto.jsonl");
+    let wait_for = |text: &'static str| {
+        let manifest = manifest.clone();
+        async move {
+            timeout(WAIT, async {
+                while !std::fs::read_to_string(&manifest)
+                    .unwrap_or_default()
+                    .contains(text)
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no se anotó: {text}"));
+        }
+    };
+    // Como si el alumno cerrara el programa.
+    agent.connection.close(0u32.into(), b"cerrado");
+    wait_for("conexión perdida").await;
+    let _again = Agent::connect(&class, "pc-01").await;
+    wait_for("equipo reconectado").await;
+}

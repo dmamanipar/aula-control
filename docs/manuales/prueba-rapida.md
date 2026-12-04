@@ -103,6 +103,12 @@ No abra la consola y `aula-servidor` a la vez.
 **Qué consta en la evidencia.** Si durante una sesión el docente mira la pantalla, toma el control o la bloquea,
 queda anotado con su inicio y su fin en la auditoría de `sesion.json`, que va firmado.
 
+Si durante una sesión se pierde un equipo (red caída o programa cerrado), el manifiesto recoge «conexión perdida
+con el equipo» y, al volver, «equipo reconectado» con el tiempo transcurrido. Las capturas que el equipo guardó
+durante un corte de red llegan después, marcadas como diferidas. Cada equipo puede guardar como mucho las
+capturas que caben en el tiempo transcurrido más un margen; un exceso se rechaza y queda como `capture_limit` en
+la auditoría.
+
 Las capturas quedan en `datos\grabaciones\AAAA-MM-DD\HHMMSS_codigo_nombre\`. Para comprobar que nadie las alteró:
 
 ```powershell
