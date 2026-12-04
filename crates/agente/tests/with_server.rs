@@ -550,3 +550,38 @@ async fn delivering_twice_keeps_both_copies() {
     let second = std::fs::read_to_string(&find(&root, "a (2).txt")[0]).unwrap();
     assert_eq!((first.as_str(), second.as_str()), ("primera", "segunda"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_student_sees_why_the_server_could_not_keep_a_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::create(&dir.path().join("pki")).unwrap();
+    let running = start_server(&ca, dir.path(), "127.0.0.1:0".parse().unwrap()).await;
+    let address = running.endpoint.local_addr().unwrap();
+    let mut student = start_agent(&ca, address, 0..0);
+    student.until("conexión", |s| s.connected).await;
+    // Un archivo ocupa el sitio de la carpeta: guardar falla como con el disco lleno.
+    std::fs::write(dir.path().join("entregas"), "").unwrap();
+    running
+        .hub
+        .request_delivery(&["pc-01".to_owned()], request(&[], 1_000))
+        .await
+        .unwrap();
+    student.until("petición", |s| s.collect.is_some()).await;
+    let work = dir.path().join("a.txt");
+    std::fs::write(&work, "trabajo").unwrap();
+    student
+        .commands
+        .send(Command::Deliver { paths: vec![work] })
+        .await
+        .unwrap();
+    student
+        .until("fallo", |s| s.uploads.len() == 1 && finished(s))
+        .await;
+    // El motivo del servidor y el cierre del stream llegan en cualquier orden.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let state = student.status.borrow().uploads[0].state.clone();
+    assert!(
+        matches!(&state, UploadState::Failed { reason } if reason.contains("no pudo guardarlo")),
+        "{state:?}"
+    );
+}

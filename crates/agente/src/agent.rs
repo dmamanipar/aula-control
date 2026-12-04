@@ -547,10 +547,18 @@ impl Agent {
                     self.set_upload(&id, UploadState::Failed { reason });
                 }
             }
-            upload::Event::Sent { id, sent } => self.set_upload(&id, UploadState::Sending { sent }),
             upload::Event::Done { id } => self.set_upload(&id, UploadState::Done),
+            // Lo que cuenta el envío solo vale mientras siga en curso: no debe
+            // tapar el motivo que ya haya dado el servidor.
+            upload::Event::Sent { id, sent } => {
+                if self.item(&id).is_some() {
+                    self.set_upload(&id, UploadState::Sending { sent });
+                }
+            }
             upload::Event::Failed { id, reason } => {
-                self.set_upload(&id, UploadState::Failed { reason });
+                if self.item(&id).is_some() {
+                    self.set_upload(&id, UploadState::Failed { reason });
+                }
             }
         }
     }
