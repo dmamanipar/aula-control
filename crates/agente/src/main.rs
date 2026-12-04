@@ -7,12 +7,16 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    windows::ejecutar()
+}
+
+#[cfg(not(windows))]
 fn main() {
     if let Err(e) = aula_captura::capturador_del_sistema() {
         eprintln!("captura no disponible todavía: {e:?}");
     }
-    #[cfg(windows)]
-    windows::ejecutar();
     #[cfg(target_os = "linux")]
     linux::ejecutar();
     #[cfg(target_os = "macos")]

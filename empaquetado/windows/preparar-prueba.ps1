@@ -30,8 +30,8 @@ function Test-Exit([string]$paso) {
 $env:RUSTFLAGS = "-C target-feature=+crt-static"
 Push-Location $raiz
 try {
-    cargo build --release -p aula-cli
-    Test-Exit "compilar herramienta aula"
+    cargo build --release -p aula-cli -p aula-agente
+    Test-Exit "compilar herramienta aula y servicio"
     foreach ($app in "consola", "alumno") {
         Push-Location "apps\$app"
         try {
@@ -69,6 +69,7 @@ foreach ($equipo in $Equipos) {
     $alumno = Join-Path $Salida "alumno-$equipo"
     New-Item -ItemType Directory -Force (Join-Path $alumno "equipo") | Out-Null
     Copy-Item (Join-Path $raiz "apps\alumno\src-tauri\target\release\aula-alumno.exe") $alumno -Force
+    Copy-Item (Join-Path $raiz "target\release\aula-agente.exe") $alumno -Force
     Copy-Item (Join-Path $certificado "*.pem") (Join-Path $alumno "equipo") -Force
     "${ServidorIp}:9500" | Set-Content -Encoding ascii (Join-Path $alumno "servidor.txt")
 }

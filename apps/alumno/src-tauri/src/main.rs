@@ -9,7 +9,8 @@
 //! Impedirlo corresponde al servicio del sistema (F-002).
 //!
 //! `aula-alumno [carpeta-del-equipo] [ip:puerto]`. Sin argumentos usa `equipo/` y
-//! `servidor.txt` junto al ejecutable.
+//! `servidor.txt` junto al ejecutable. Con `--servicio` (así la abre el servicio de
+//! Windows) arranca sin mostrar la ventana.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -557,7 +558,7 @@ async fn supervise(window: WebviewWindow, status: watch::Receiver<Status>) {
 }
 
 fn configuration() -> Result<(PathBuf, SocketAddr), String> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).filter(|a| !a.starts_with("--"));
     let beside = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
@@ -576,6 +577,9 @@ fn configuration() -> Result<(PathBuf, SocketAddr), String> {
         .map_err(|_| "la dirección del servidor debe ser ip:puerto".to_owned())?;
     Ok((identity, address))
 }
+
+/// Argumento que añade el servicio de Windows (F-002).
+const BY_SERVICE: &str = "--servicio";
 
 /// Arranca el agente; si falla, la ventana muestra el motivo.
 fn start_agent(
@@ -609,7 +613,11 @@ fn main() {
     // una segunda copia. En modo de prueba se permiten varias.
     builder = builder.plugin(tauri_plugin_dialog::init());
     if !test_mode() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _dir| {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _dir| {
+            // El servicio reintenta solo; eso no debe sacar la ventana.
+            if args.iter().any(|a| a == BY_SERVICE) {
+                return;
+            }
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.show();
@@ -632,6 +640,12 @@ fn main() {
                 panel: AtomicBool::new(false),
             });
             if let Some(window) = app.get_webview_window("main") {
+                // Abierta por el servicio, aparece cuando haya algo que mostrar. Si no
+                // pudo arrancar, la ventana se queda para explicar el motivo.
+                let quiet = std::env::args().any(|a| a == BY_SERVICE);
+                if quiet && window.state::<Shared>().error.is_none() {
+                    window.hide()?;
+                }
                 tauri::async_runtime::spawn(supervise(window, status));
             }
             Ok(())

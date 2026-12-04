@@ -51,6 +51,25 @@ Copie en una carpeta:
 
 Ejecute `aula-alumno.exe`. Necesita WebView2 y el redistribuible de Visual C++.
 
+### Arranque automático con el servicio (opcional)
+
+En la carpeta del alumno, con PowerShell **como administrador**:
+
+```powershell
+.ula-agente.exe instalar
+```
+
+Copia el programa a `C:\Program Files\Aula Control` e instala el servicio **Aula Control · Agente**. Desde entonces
+el programa del alumno se abre solo en cada sesión, sin ventana hasta que haga falta, y si se cierra vuelve a
+abrirse. Antes de instalar, cierre el que esté abierto a mano. Para actualizar, repita `instalar` desde la carpeta
+nueva. Para quitarlo:
+
+```powershell
+.ula-agente.exe desinstalar
+```
+
+Pruébelo primero en un solo equipo. Los fallos del servicio quedan en `servicio.log`, en la carpeta instalada.
+
 ## 5. Uso de la consola del docente
 
 Los botones actúan sobre **todos** los equipos, o solo sobre los marcados en la lista.
@@ -126,9 +145,10 @@ $env:AULA_PRUEBA = "1"; .\apps\alumno\src-tauri\target\debug\aula-alumno.exe $HO
 
 ## Límites actuales
 
-- El alumno puede terminar el proceso desde el administrador de tareas (falta el servicio, F-002).
+- El alumno puede terminar el proceso desde el administrador de tareas. Con el servicio vuelve a abrirse a los
+  pocos segundos; sin él, no.
 - El formulario cubre un solo monitor.
-- No arranca solo con Windows.
+- Sin el servicio, no arranca solo con Windows.
 - No abra dos copias del programa en el mismo equipo: se desconectan entre sí.
 - La firma de la evidencia prueba qué recibió el servidor y cuándo, **no** que fuera la pantalla real: un alumno
   con conocimientos puede usar la clave de su equipo en un programa modificado. Cerrar ese hueco requiere F-002.
