@@ -7,9 +7,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aula_agente::System;
 use aula_agente::{run, Command, FileState, Input, Settings, Status, UploadState};
 use aula_captura::{Capturador, ErrorCaptura, Frame, Geometria};
 use aula_protocolo::quic;
+use aula_protocolo::v1::power_action::Action;
 use aula_protocolo::v1::{self, input_event::Event};
 use aula_seguridad::Ca;
 use aula_servidor::deliveries::DeliveryRequest;
@@ -670,4 +672,90 @@ async fn remote_control_warns_first_and_releases_what_it_left_pressed() {
     student.until("fin del control", |s| !s.controlled).await;
     assert_eq!(*input.0.lock().unwrap(), vec![shift(true), shift(false)]);
     assert!(running.hub.input("pc-09", Vec::new()).await.is_err());
+}
+
+#[derive(Debug, Default)]
+struct FakeSystem(std::sync::Mutex<Vec<String>>);
+
+impl System for FakeSystem {
+    fn power(&self, action: Action) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(format!("{action:?}"));
+        Ok(())
+    }
+
+    fn launch(&self, program: &str) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(program.to_owned());
+        Ok(())
+    }
+
+    fn open_url(&self, url: &str) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(url.to_owned());
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn classroom_orders_are_checked_announced_and_audited() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ca::create(&dir.path().join("pki")).unwrap();
+    let running = start_server(&ca, dir.path(), "127.0.0.1:0".parse().unwrap()).await;
+    let done = Arc::new(FakeSystem::default());
+    let mut settings = Settings::new(running.endpoint.local_addr().unwrap());
+    settings.system = Some(done.clone());
+    let mut student = start_with(&ca, "pc-01", settings, 0..0);
+    student.register(&running).await;
+    let session = running
+        .hub
+        .start_session("pc-01", params(60_000), "docente")
+        .await
+        .unwrap();
+    let hub = &running.hub;
+
+    assert!(hub.open_url("pc-01", "file:///c:/x").await.is_err());
+    assert!(hub.launch("pc-01", "cmd.exe").await.is_err());
+    assert!(hub.open_url("pc-09", "unsa.edu.pe").await.is_err());
+    assert!(hub.wake("pc-09").await.is_err());
+    hub.open_url("pc-01", "unsa.edu.pe").await.unwrap();
+    hub.launch("pc-01", "Calculadora").await.unwrap();
+
+    // Cancelada: el alumno ve ambos avisos y no se apaga nada.
+    hub.power("pc-01", Action::Shutdown, 10).await.unwrap();
+    student.until("aviso", |s| s.messages.len() == 1).await;
+    hub.power("pc-01", Action::Unspecified, 0).await.unwrap();
+    student
+        .until("cancelación", |s| s.messages.len() == 2)
+        .await;
+
+    // Un plazo demasiado corto se alarga hasta el mínimo.
+    let asked = tokio::time::Instant::now();
+    hub.power("pc-01", Action::Reboot, 0).await.unwrap();
+    let status = student.until("aviso", |s| s.messages.len() == 3).await;
+    assert!(status.messages[2].text.contains("10 segundos"));
+    while done.0.lock().unwrap().len() < 3 {
+        assert!(asked.elapsed() < WAIT, "{:?}", done.0.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(asked.elapsed() >= Duration::from_secs(10));
+    assert_eq!(
+        *done.0.lock().unwrap(),
+        ["https://unsa.edu.pe", "calc.exe", "Reboot"]
+    );
+
+    running.hub.stop("pc-01", "docente").await.unwrap();
+    sealed_report(&running, &session.id).await;
+    let session = running.server.session(&session.id).await.unwrap().unwrap();
+    let audit = std::fs::read_to_string(running.server.folder_of(&session).join("sesion.json"));
+    let audit = audit.unwrap();
+    for action in [
+        "open_url",
+        "launch_app",
+        "shutdown",
+        "power_cancel",
+        "reboot",
+    ] {
+        assert!(
+            audit.contains(&format!("\"{action}\"")),
+            "{action}: {audit}"
+        );
+    }
 }

@@ -116,6 +116,19 @@ controlando su equipo» y, un segundo después, su equipo obedece. Para terminar
 **Cerrar**. No funciona sobre programas abiertos como administrador, el aviso de UAC ni Ctrl+Alt+Supr, y la
 imagen se renueva unas pocas veces por segundo. Solo equipos Windows.
 
+**Abrir webs y programas.** Escriba una dirección (sin `http` se usa `https`) o elija un programa. La lista de
+programas está en `datos\programas.txt`, con líneas `Nombre = programa`: un nombre como `notepad.exe` o la ruta
+completa en el equipo del alumno. Se crea al abrir la consola por primera vez y puede editarla sin reiniciar. La
+consola no puede saber si el equipo logró abrirlo.
+
+**Energía.** Reiniciar, apagar y cerrar sesión piden un segundo clic; el alumno recibe un aviso y 30 segundos
+para guardar, y **Cancelar la orden** la anula en ese plazo. No se fuerza el cierre de programas con trabajo sin
+guardar. Solo los reciben equipos con una sesión de Windows abierta.
+
+**Encender.** Requiere activar Wake-on-LAN en la BIOS y en la tarjeta de red, red cableada y la misma red que el
+docente. El equipo debe haberse conectado antes al menos una vez (su dirección queda en
+`datos\equipos-mac.txt`). Seleccione los equipos apagados y pulse **Encender**.
+
 Sin interfaz gráfica sigue disponible `aula-servidor <datos> <pki\servidor>`, con órdenes escritas.
 No abra la consola y `aula-servidor` a la vez.
 

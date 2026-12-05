@@ -13,9 +13,9 @@ Estados: `borrador` → `aprobada` → `en curso` → `en revisión` → `integr
 | F-006 | Bloquear pantalla y enviar mensajes | sí | 1 | en revisión |
 | F-007 | Alta de equipos con certificados y MSI desplegable | sí | 1 | borrador |
 | F-008 | Modo demostración (docente o alumno a todos) | sí | 2 | borrador |
-| F-009 | Abrir aplicaciones y sitios web en los equipos | sí | 2 | borrador |
+| F-009 | Abrir aplicaciones y sitios web en los equipos | sí | 2 | en revisión |
 | F-010 | Recolectar archivos (entregas) | sí | 2 | en revisión |
-| F-011 | Encender (WoL), reiniciar, apagar, cerrar sesión | sí | 2 | borrador |
+| F-011 | Encender (WoL), reiniciar, apagar, cerrar sesión | sí | 2 | en revisión |
 | F-012 | Agente para Linux X11 | sí | 2 | borrador |
 | F-013 | Captura del escritorio seguro (UAC, inicio de sesión) | sí | 2 | borrador |
 | F-014 | Directorio LDAP/AD y ubicaciones | sí | 3 | borrador |

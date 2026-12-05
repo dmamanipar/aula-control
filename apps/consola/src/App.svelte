@@ -37,6 +37,12 @@
   let extensions = $state("");
   let maxMegabytes = $state(100);
   let lockText = $state("Atiendan al docente.");
+  let url = $state("");
+  let programs = $state<string[]>([]);
+  let program = $state("");
+  // Orden de energía pendiente del segundo clic.
+  let confirming = $state<string | null>(null);
+  let powerTimer: ReturnType<typeof setTimeout> | undefined;
   let notice = $state("");
   let problems = $state<string[]>([]);
   let busy = $state(false);
@@ -270,6 +276,72 @@
     }
   }
 
+  const powerOrders = [
+    { action: "reboot", label: "Reiniciar" },
+    { action: "shutdown", label: "Apagar" },
+    { action: "logoff", label: "Cerrar sesión de Windows" },
+  ];
+
+  function power(action: string, label: string) {
+    clearTimeout(powerTimer);
+    if (confirming !== action) {
+      confirming = action;
+      powerTimer = setTimeout(() => (confirming = null), 4000);
+      return;
+    }
+    confirming = null;
+    order(
+      "power",
+      { action },
+      `${label}: aviso de 30 s enviado`,
+      targets.filter((h) => h.connected),
+    );
+  }
+
+  const cancelPower = () =>
+    order(
+      "power",
+      { action: "cancel" },
+      "Cancelación enviada",
+      targets.filter((h) => h.connected),
+    );
+
+  const wake = () =>
+    order(
+      "wake",
+      {},
+      "Encendido enviado",
+      targets.filter((h) => !h.connected),
+    );
+
+  async function openUrl(event: SubmitEvent) {
+    event.preventDefault();
+    await order(
+      "open_url",
+      { url },
+      "Página enviada",
+      targets.filter((h) => h.connected),
+    );
+  }
+
+  const launch = () =>
+    order(
+      "launch",
+      { name: program },
+      `Orden de abrir ${program} enviada`,
+      targets.filter((h) => h.connected),
+    );
+
+  // Se relee al desplegar: el docente puede editar la lista en cualquier momento.
+  async function loadPrograms() {
+    try {
+      programs = await invoke<string[]>("programs");
+      if (!programs.includes(program)) program = programs[0] ?? "";
+    } catch (e) {
+      notice = String(e);
+    }
+  }
+
   function megabytes(bytes: number): string {
     return bytes < 1024 * 1024
       ? `${Math.ceil(bytes / 1024)} KB`
@@ -312,6 +384,7 @@
     // Con el control tomado, la imagen se pide más seguido.
     const follower = setInterval(() => remote && look(), 300);
     refresh();
+    loadPrograms();
     return () => {
       clearInterval(timer);
       clearInterval(viewer);
@@ -404,6 +477,31 @@
       </button>
       <button type="button" class="plain" onclick={openDeliveries}>Abrir entregas</button>
     </form>
+    <form class="card" onsubmit={openUrl}>
+      <h2>8. Abrir en los equipos</h2>
+      <input class="text" aria-label="Dirección web" placeholder="Dirección web" required bind:value={url} />
+      <button type="submit" disabled={busy}>Abrir web en {scope}</button>
+      <select aria-label="Programa" bind:value={program} onfocus={loadPrograms}>
+        {#each programs as name}<option>{name}</option>{/each}
+      </select>
+      <button type="button" disabled={busy || !program} onclick={launch}>Abrir programa en {scope}</button>
+    </form>
+    <div class="card">
+      <h2>9. Energía</h2>
+      <button disabled={busy || !targets.some((h) => !h.connected)} onclick={wake}>
+        Encender a {scope}
+      </button>
+      {#each powerOrders as p (p.action)}
+        <button
+          class="danger"
+          disabled={busy || !targets.some((h) => h.connected)}
+          onclick={() => power(p.action, p.label)}
+        >
+          {confirming === p.action ? `Confirmar: ${p.label} a ${scope}` : p.label}
+        </button>
+      {/each}
+      <button class="plain" disabled={busy} onclick={cancelPower}>Cancelar la orden</button>
+    </div>
   </section>
 
   {#if notice}
@@ -599,6 +697,13 @@
   input.text {
     width: 100%;
     box-sizing: border-box;
+    font: inherit;
+    padding: 0.35rem;
+    border-radius: 6px;
+    border: 1px solid #7f95a8;
+  }
+  select {
+    flex: 1;
     font: inherit;
     padding: 0.35rem;
     border-radius: 6px;

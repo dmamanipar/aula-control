@@ -42,6 +42,36 @@ pub fn mark_from_network(path: &Path) {
     }
 }
 
+/// Dirección que se puede entregar al navegador: `http` o `https`, sin espacios.
+pub fn web_url(url: &str) -> Option<&str> {
+    let rest = ["http://", "https://"].iter().find_map(|scheme| {
+        let start = url.get(..scheme.len())?;
+        start
+            .eq_ignore_ascii_case(scheme)
+            .then(|| &url[scheme.len()..])
+    })?;
+    let odd = |c: char| c.is_whitespace() || c.is_control() || "\"<>\\".contains(c);
+    (url.len() <= 2000 && !rest.is_empty() && !rest.starts_with('/') && !url.chars().any(odd))
+        .then_some(url)
+}
+
+/// Programa que se puede pedir abrir: un nombre suelto (`notepad.exe`) o una ruta
+/// completa de un disco local. Nunca rutas de red ni relativas.
+pub fn program(path: &str) -> Option<&str> {
+    let drive = path.len() > 3
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && matches!(path.get(1..3), Some(":\\" | ":/"));
+    let tail = if drive { &path[3..] } else { path };
+    let odd = |c: char| c.is_control() || "\"<>|?*:".contains(c);
+    let bare = !path.contains(['/', '\\']);
+    (path.len() <= 260
+        && (drive || bare)
+        && !tail.chars().any(odd)
+        && path.to_ascii_lowercase().ends_with(".exe")
+        && path.len() > 4)
+        .then_some(path)
+}
+
 /// Mueve `part` a un nombre libre dentro de `folder`: `informe.pdf`, `informe (2).pdf`...
 /// `name` debe haber pasado por [`safe_name`].
 pub fn publish(part: &Path, folder: &Path, name: &str) -> io::Result<PathBuf> {
@@ -101,6 +131,42 @@ mod tests {
         assert!(valid_id("3f2a-9b"));
         assert!(!valid_id("../x"));
         assert!(!valid_id(""));
+    }
+
+    #[test]
+    fn only_web_addresses_and_local_programs_are_accepted() {
+        for good in ["https://unsa.edu.pe/a?b=1&c=2", "HTTP://10.0.0.1:8080"] {
+            assert_eq!(web_url(good), Some(good));
+        }
+        for bad in [
+            "unsa.edu.pe",
+            "file:///c:/x",
+            "https://",
+            "https:///x",
+            "javascript:alert(1)",
+            "https://a b",
+            "https://a\"b",
+            "ñ",
+        ] {
+            assert_eq!(web_url(bad), None, "{bad:?}");
+        }
+        for good in ["notepad.exe", r"C:\Program Files\App\app.EXE", "d:/x/y.exe"] {
+            assert_eq!(program(good), Some(good));
+        }
+        for bad in [
+            "",
+            ".exe",
+            "cmd",
+            "script.bat",
+            r"\\equipo\recurso\x.exe",
+            r"..\x.exe",
+            r"carpeta\x.exe",
+            "C:x.exe",
+            "a:flujo.exe",
+            "ñ.txt",
+        ] {
+            assert_eq!(program(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

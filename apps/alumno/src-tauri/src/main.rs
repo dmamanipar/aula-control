@@ -597,6 +597,7 @@ fn start_agent(
         let mut settings = Settings::new(address);
         settings.downloads = Some(downloads);
         settings.input = aula_agente::system_input();
+        settings.system = aula_agente::system_actions();
         if let Err(e) = aula_agente::run(tls, settings, capturer, commands, status).await {
             eprintln!("agente detenido: {e}");
         }

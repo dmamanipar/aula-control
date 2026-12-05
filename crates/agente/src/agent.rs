@@ -19,6 +19,7 @@ use crate::capture::{self, now_ms, Shot, Taken};
 use crate::control::{Held, Input};
 use crate::files::{self, Expected, FileItem, FileState, Update};
 use crate::link::{self, Event, Outbox};
+use crate::system::{self, System};
 use crate::upload::{self, Collect, Upload, UploadState};
 
 /// Margen sobre el reloj local para que el aviso del servidor llegue antes (máx. 5 s).
@@ -47,6 +48,8 @@ pub struct Settings {
     pub max_pending_bytes: usize,
     /// Teclado y ratón para el control remoto. `None`: no se admite.
     pub input: Option<Arc<dyn Input>>,
+    /// Apagado y apertura de programas y webs. `None`: no se admiten.
+    pub system: Option<Arc<dyn System>>,
 }
 
 impl Settings {
@@ -58,6 +61,7 @@ impl Settings {
             max_pending: 120,
             max_pending_bytes: 96 * 1024 * 1024,
             input: None,
+            system: None,
         }
     }
 }
@@ -192,6 +196,8 @@ struct Agent {
     /// Antes de este momento no se toma ninguna imagen.
     shows_from: Instant,
     control_session: Option<Control>,
+    /// Orden de energía avisada y aún sin cumplir.
+    power: Option<(v1::power_action::Action, Instant)>,
     /// Miniatura pedida y aún sin tomar.
     wanted_width: Option<u32>,
     /// Entrega a la que pertenece la lista de enviados.
@@ -471,19 +477,14 @@ impl Agent {
                 let text = lock.active.then(|| clipped(&lock.text));
                 self.status.send_modify(|st| st.lock = text);
             }
-            Body::TextMessage(message) => {
-                self.last_message += 1;
-                let message = Message {
-                    id: self.last_message,
-                    text: clipped(&message.text),
-                };
-                self.status.send_modify(|st| {
-                    st.messages.push(message);
-                    if st.messages.len() > MAX_MESSAGES {
-                        st.messages.remove(0);
-                    }
-                });
-            }
+            Body::TextMessage(message) => self.show_message(&message.text),
+            Body::PowerAction(order) => self.on_power(&order),
+            Body::OpenUrl(order) => self.act("abrir la página", |system| {
+                names::web_url(&order.url).map(|url| system.open_url(url))
+            }),
+            Body::LaunchApp(order) => self.act("abrir el programa", |system| {
+                names::program(&order.program).map(|path| system.launch(path))
+            }),
             Body::ThumbnailRequest(request) => self.on_view(request.max_width),
             Body::InputEvent(event) => self.on_input(event),
             Body::FileCollectRequest(request) => self.on_collect(request),
@@ -502,6 +503,62 @@ impl Agent {
                 self.set_file(&error.file_id, FileState::Failed { reason });
             }
             _ => {}
+        }
+    }
+
+    fn show_message(&mut self, text: &str) {
+        self.last_message += 1;
+        let message = Message {
+            id: self.last_message,
+            text: clipped(text),
+        };
+        self.status.send_modify(|st| {
+            st.messages.push(message);
+            if st.messages.len() > MAX_MESSAGES {
+                st.messages.remove(0);
+            }
+        });
+    }
+
+    /// `action` devuelve `None` si lo pedido no es válido.
+    fn act(&self, what: &str, action: impl FnOnce(&dyn System) -> Option<std::io::Result<()>>) {
+        let Some(system) = &self.settings.system else {
+            return;
+        };
+        match action(system.as_ref()) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => warn!("no se pudo {what}: {e}"),
+            None => warn!("orden rechazada: no se puede {what}"),
+        }
+    }
+
+    /// Avisa al alumno y programa la orden; `Unspecified` cancela la pendiente.
+    fn on_power(&mut self, order: &v1::PowerAction) {
+        use v1::power_action::Action;
+        if self.settings.system.is_none() {
+            return;
+        }
+        let Ok(action) = Action::try_from(order.action) else {
+            return;
+        };
+        if action == Action::Unspecified {
+            if self.power.take().is_some() {
+                self.show_message(&system::warning(action, 0, ""));
+            }
+            return;
+        }
+        let delay = order
+            .delay_s
+            .clamp(system::MIN_DELAY_S, system::MAX_DELAY_S);
+        self.power = Some((action, Instant::now() + Duration::from_secs(delay.into())));
+        self.show_message(&system::warning(action, delay, order.notice.trim()));
+    }
+
+    fn run_power(&mut self) {
+        if let Some((action, _)) = self.power.take_if(|(_, at)| Instant::now() >= *at) {
+            self.act("cumplir la orden de energía", |system| {
+                Some(system.power(action))
+            });
         }
     }
 
@@ -856,6 +913,7 @@ pub async fn run(
         watched_until: None,
         shows_from: Instant::now(),
         control_session: None,
+        power: None,
         wanted_width: None,
         uploads_of: String::new(),
         chosen: HashMap::new(),
@@ -904,6 +962,7 @@ pub async fn run(
                     agent.stop_recording();
                 }
                 agent.send_pending(true);
+                agent.run_power();
                 if agent.watched_until.is_some_and(|at| Instant::now() >= at) {
                     agent.stop_watching();
                 }

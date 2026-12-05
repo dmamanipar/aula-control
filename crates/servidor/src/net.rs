@@ -7,13 +7,15 @@
 //! para que un agente nunca reciba órdenes en un orden distinto al aplicado.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aula_protocolo::quic::{self, FramedRecv, FramedSend};
 use aula_protocolo::v1::{
-    self, envelope::Body, Envelope, RegistrationRequest, RegistrationResult, ServerWelcome,
+    self, envelope::Body, power_action::Action, Envelope, RegistrationRequest, RegistrationResult,
+    ServerWelcome,
 };
 use aula_protocolo::Channel;
 use quinn::{Connection, Endpoint, Incoming, VarInt};
@@ -21,6 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::{mpsc, Mutex};
 use tracing::{info, warn};
 
+use crate::actions::{self, Card, Program};
 use crate::deliveries::{self, Collect, DeliveryRequest};
 use crate::files::{self, Delivery, FileInfo, Offer};
 use crate::registration::Participant;
@@ -54,6 +57,14 @@ pub enum CommandError {
     BadText,
     #[error("el tamaño máximo debe estar entre 1 byte y 2 GB")]
     BadLimit,
+    #[error("escriba una dirección web válida (http o https)")]
+    BadUrl,
+    #[error("ese programa no está en la lista del aula")]
+    UnknownProgram,
+    #[error("aún no se conoce la tarjeta de red de {0}")]
+    UnknownCard(String),
+    #[error("no se pudo enviar el encendido: {0}")]
+    Wake(std::io::Error),
     #[error("no se pudo preparar el archivo: {0}")]
     File(std::io::Error),
     #[error(transparent)]
@@ -156,6 +167,8 @@ struct State {
     sending: HashMap<(String, String), u64>,
     /// Cuándo se perdió cada equipo que estaba en una sesión.
     lost: HashMap<String, i64>,
+    /// Tarjetas de red conocidas, para encender equipos.
+    cards: BTreeMap<String, Card>,
 }
 
 impl State {
@@ -235,11 +248,15 @@ fn session_end(session: &Session, reason: v1::session_end::Reason) -> Body {
 
 impl Hub {
     pub fn new(server: Arc<Server>, server_name: String, classroom: String) -> Arc<Self> {
+        let state = State {
+            cards: actions::cards(server.data_dir()),
+            ..State::default()
+        };
         Arc::new(Self {
             server,
             server_name,
             classroom,
-            state: Mutex::default(),
+            state: Mutex::new(state),
         })
     }
 
@@ -388,6 +405,12 @@ impl Hub {
         });
         let generation = self.join(host, connection, outbox).await?;
         info!(%host, "equipo conectado");
+        let (hub, name, ip) = (
+            self.clone(),
+            host.to_owned(),
+            connection.remote_address().ip(),
+        );
+        tokio::spawn(async move { hub.remember(&name, ip).await });
 
         let media = tokio::spawn(
             self.clone()
@@ -924,6 +947,94 @@ impl Hub {
         Ok(session)
     }
 
+    /// Envía una orden puntual y, si hay sesión, la deja en la auditoría.
+    async fn order(&self, host: &str, body: Body, action: &str) -> Result<(), CommandError> {
+        let state = self.state.lock().await;
+        if !state.agents.contains_key(host) {
+            return Err(CommandError::NotConnected(host.to_owned()));
+        }
+        if let Some(session) = self.server.live_session(host).await? {
+            self.server
+                .note(&session.id, TEACHER, action, now_ms())
+                .await?;
+        }
+        state.send(host, body);
+        Ok(())
+    }
+
+    /// Reinicia, apaga o cierra sesión tras avisar al alumno. `Unspecified` cancela.
+    pub async fn power(
+        &self,
+        host: &str,
+        action: Action,
+        delay_s: u32,
+    ) -> Result<(), CommandError> {
+        let name = match action {
+            Action::Reboot => "reboot",
+            Action::Shutdown => "shutdown",
+            Action::Logoff => "logoff",
+            Action::Unspecified => "power_cancel",
+        };
+        let body = Body::PowerAction(v1::PowerAction {
+            action: action.into(),
+            delay_s,
+            notice: String::new(),
+        });
+        self.order(host, body, name).await
+    }
+
+    pub async fn open_url(&self, host: &str, url: &str) -> Result<(), CommandError> {
+        let url = actions::web_address(url).ok_or(CommandError::BadUrl)?;
+        let body = Body::OpenUrl(v1::OpenUrl { url });
+        self.order(host, body, "open_url").await
+    }
+
+    pub fn programs(&self) -> std::io::Result<Vec<Program>> {
+        actions::programs(self.server.data_dir())
+    }
+
+    /// Abre un programa de la lista del aula, indicado por su nombre en ella.
+    pub async fn launch(&self, host: &str, name: &str) -> Result<(), CommandError> {
+        let program = self
+            .programs()
+            .map_err(CommandError::File)?
+            .into_iter()
+            .find(|p| p.name == name)
+            .ok_or(CommandError::UnknownProgram)?;
+        let body = Body::LaunchApp(v1::LaunchApp {
+            program: program.path,
+            args: Vec::new(),
+        });
+        self.order(host, body, "launch_app").await
+    }
+
+    /// Enciende un equipo que se conectó alguna vez.
+    pub async fn wake(&self, host: &str) -> Result<(), CommandError> {
+        let card = self
+            .state
+            .lock()
+            .await
+            .cards
+            .get(host)
+            .copied()
+            .ok_or_else(|| CommandError::UnknownCard(host.to_owned()))?;
+        actions::wake(card).map_err(CommandError::Wake)
+    }
+
+    /// Recuerda la tarjeta de red de un equipo recién conectado.
+    async fn remember(&self, host: &str, address: IpAddr) {
+        let found = tokio::task::spawn_blocking(move || actions::lookup(address)).await;
+        let Ok(Some(card)) = found else {
+            return;
+        };
+        let mut state = self.state.lock().await;
+        if state.cards.insert(host.to_owned(), card) != Some(card) {
+            if let Err(e) = actions::save_cards(self.server.data_dir(), &state.cards) {
+                warn!(%host, "no se pudo guardar la tarjeta de red: {e}");
+            }
+        }
+    }
+
     /// Bloquea (`Some(texto)`) o desbloquea. Desbloquear se admite aunque el equipo
     /// no esté conectado.
     pub async fn set_lock(&self, host: &str, text: Option<&str>) -> Result<(), CommandError> {
@@ -1146,7 +1257,13 @@ impl Hub {
             .into_iter()
             .map(|s| (s.host.clone(), s))
             .collect();
-        let names: BTreeSet<&String> = state.agents.keys().chain(live.keys()).collect();
+        // Los apagados con tarjeta conocida también se listan, para encenderlos.
+        let names: BTreeSet<&String> = state
+            .agents
+            .keys()
+            .chain(live.keys())
+            .chain(state.cards.keys())
+            .collect();
         let mut out = Vec::with_capacity(names.len());
         for host in names {
             let participant = self.server.participant(host).await?;

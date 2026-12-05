@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use aula_protocolo::quic;
-use aula_protocolo::v1::{self, input_event::Event, pointer_button::Button};
+use aula_protocolo::v1::{self, input_event::Event, pointer_button::Button, power_action::Action};
 use aula_seguridad::Identity;
 use aula_servidor::deliveries::DeliveryRequest;
 use aula_servidor::files::Delivery;
@@ -30,6 +30,8 @@ const ACTOR: &str = "docente";
 const DEFAULT_ADDRESS: &str = "0.0.0.0:9500";
 const JPEG_QUALITY: i64 = 70;
 const MINUTE_MS: f64 = 60_000.0;
+/// Margen para guardar el trabajo y para cancelar una orden de energía.
+const POWER_DELAY_S: u32 = 30;
 
 struct Running {
     hub: Arc<Hub>,
@@ -239,6 +241,83 @@ async fn send_message(
     let mut out = Vec::with_capacity(hosts.len());
     for host in hosts {
         let result = app.hub.send_message(&host, &text).await;
+        out.push(outcome(host, result));
+    }
+    Ok(out)
+}
+
+/// `action`: `reboot`, `shutdown`, `logoff` o `cancel`.
+#[tauri::command]
+async fn power(
+    shared: tauri::State<'_, Shared>,
+    hosts: Vec<String>,
+    action: String,
+) -> Result<Vec<Outcome>, String> {
+    let app = running(&shared)?;
+    let action = match action.as_str() {
+        "reboot" => Action::Reboot,
+        "shutdown" => Action::Shutdown,
+        "logoff" => Action::Logoff,
+        "cancel" => Action::Unspecified,
+        _ => return Err("orden desconocida".to_owned()),
+    };
+    let mut out = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let result = app.hub.power(&host, action, POWER_DELAY_S).await;
+        out.push(outcome(host, result));
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn wake(
+    shared: tauri::State<'_, Shared>,
+    hosts: Vec<String>,
+) -> Result<Vec<Outcome>, String> {
+    let app = running(&shared)?;
+    let mut out = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let result = app.hub.wake(&host).await;
+        out.push(outcome(host, result));
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+async fn open_url(
+    shared: tauri::State<'_, Shared>,
+    hosts: Vec<String>,
+    url: String,
+) -> Result<Vec<Outcome>, String> {
+    let app = running(&shared)?;
+    let mut out = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let result = app.hub.open_url(&host, &url).await;
+        out.push(outcome(host, result));
+    }
+    Ok(out)
+}
+
+/// Nombres de la lista del aula.
+#[tauri::command]
+fn programs(shared: tauri::State<'_, Shared>) -> Result<Vec<String>, String> {
+    let list = running(&shared)?
+        .hub
+        .programs()
+        .map_err(|e| e.to_string())?;
+    Ok(list.into_iter().map(|p| p.name).collect())
+}
+
+#[tauri::command]
+async fn launch(
+    shared: tauri::State<'_, Shared>,
+    hosts: Vec<String>,
+    name: String,
+) -> Result<Vec<Outcome>, String> {
+    let app = running(&shared)?;
+    let mut out = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let result = app.hub.launch(&host, &name).await;
         out.push(outcome(host, result));
     }
     Ok(out)
@@ -546,6 +625,11 @@ fn main() {
             close_delivery,
             open_deliveries,
             send_message,
+            power,
+            wake,
+            open_url,
+            programs,
+            launch,
             open_recordings
         ])
         .run(tauri::generate_context!());
